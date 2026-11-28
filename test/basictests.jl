@@ -905,6 +905,27 @@ end
     @test iszero(expv!(fill!(w, NaN), -0.01im, Kzero; cache))
 end
 
+@testset "Complex-time expv! with out-of-place exponential methods" begin
+    A = ComplexF64[0 0; 1 0]
+    b = ComplexF64[1, 0]
+    Ks = arnoldi(A, b; m = 2)
+    rtol = 4eps(Float64)
+    for expmethod in (ExpMethodNative(), ExpMethodGeneric(), ExpMethodGeneric(7))
+        @testset "$(typeof(expmethod))" begin
+            cache = ExpvCache{ComplexF64}(1)
+            for t in (0.1 + 0.2im, -0.3 + 0.4im)
+                cached = expv!(similar(b), t, Ks; cache, expmethod)
+                uncached = expv!(similar(b), t, Ks; cache = nothing, expmethod)
+                reference = exp(t * A) * b
+                @test cached ≈ b + t * A * b rtol = rtol
+                @test cached ≈ uncached rtol = rtol
+                @test cached ≈ reference rtol = rtol
+                @test uncached ≈ reference rtol = rtol
+            end
+        end
+    end
+end
+
 @testset "kiops at several output times" begin
     A = [-2.0 1.0; 0.5 -1.0]
     b = [1.0, 0.5]
