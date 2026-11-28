@@ -271,17 +271,20 @@ function expv!(
         # Optimize the case for symtridiagonal H
         F = eigen!(U <: Real ? SymTridiagonal(real(Hcopy)) : Hermitian(Hcopy))
         expHe = F.vectors * (exp.(t * F.values) .* conj.(@view(F.vectors[1, :])))
-    elseif cache isa ExpvCache && expmethod isa ExpMethodHigham2005Base &&
-            eltype(Hcopy) <: BlasFloat && promote_type(typeof(t), eltype(Hcopy)) === eltype(Hcopy)
+    elseif cache isa ExpvCache && promote_type(typeof(t), eltype(Hcopy)) === eltype(Hcopy)
         expwork = get_expcache!(cache, Hcopy, expmethod)
         lmul!(t, Hcopy)
-        _exponential!(Hcopy, expmethod, expwork)
+        expH = _exponential!(Hcopy, expmethod, expwork)
         expcol = cache.expcol
-        length(expcol) < m && resize!(expcol, m)
-        @inbounds for i in 1:m
-            expcol[i] = Hcopy[i, 1]
+        expHe = if eltype(expH) === eltype(expcol)
+            length(expcol) < m && resize!(expcol, m)
+            @inbounds for i in 1:m
+                expcol[i] = expH[i, 1]
+            end
+            @view(expcol[1:m])
+        else
+            @view(expH[:, 1])
         end
-        expHe = @view(expcol[1:m])
     else
         expH = exponential!(t * Hcopy, expmethod)
         expHe = @view(expH[:, 1])

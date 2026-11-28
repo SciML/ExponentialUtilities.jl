@@ -926,6 +926,24 @@ end
     end
 end
 
+@testset "Complex-time expv! with narrower cache element types" begin
+    for (T, expmethod, rtol) in (
+            (ComplexF16, ExpMethodHigham2005Base(), 2eps(Float16)),
+            (ComplexF32, ExpMethodGeneric(), 4eps(Float64)),
+        )
+        A = T[1 0; 1 1]
+        b = T[1, 0]
+        t = T(0.002, 0.003)
+        Ks = arnoldi(A, b; m = 2)
+        cache = ExpvCache{T}(2)
+        cached = expv!(zeros(ComplexF64, 2), t, Ks; cache, expmethod)
+        uncached = expv!(zeros(ComplexF64, 2), t, Ks; expmethod)
+        reference = exp(ComplexF64(t) * ComplexF64.(A)) * ComplexF64.(b)
+        @test cached ≈ reference rtol = rtol
+        @test cached ≈ uncached rtol = rtol
+    end
+end
+
 @testset "kiops at several output times" begin
     A = [-2.0 1.0; 0.5 -1.0]
     b = [1.0, 0.5]
