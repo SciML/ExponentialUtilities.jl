@@ -720,6 +720,21 @@ end
        
 end
 
+@testset "Happy breakdown after Arnoldi reorthogonalisation" begin
+    A = Matrix{Float64}(I, 6, 6)
+    A[1, 6] = 1
+    b = [ones(5); 0.0]
+    Ks = arnoldi(A, b; m = 2, tol = 0, reorth = true)
+    @test Ks.m == 1
+    @test Ks.wasbreakdown
+    @test all(isfinite, getV(Ks))
+    @test all(isfinite, getH(Ks))
+
+    w = expv(0.1, A, b; m = 2, tol = 0, reorth = true)
+    @test all(isfinite, w)
+    @test w ≈ exp(0.1 * A) * b
+end
+
 @testset "PhivCache reuse (issue: cache reallocated every call)" begin
     Random.seed!(0)
     n, m, k = 40, 10, 3

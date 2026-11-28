@@ -322,6 +322,7 @@ function arnoldi_step!(
         end
     end
     β = H[j + 1, j] = norm(y)
+    reorth && iszero(β) && return β
     @. y /= β
     return β
 end
@@ -388,7 +389,7 @@ function arnoldi!(
     iszero(iop) && (iop = m)
     for j in init:m
         beta = arnoldi_step!(j, iop, A, V, H, n, p; reorth=reorth)
-        if beta < tol # happy-breakdown
+        if beta < tol || (reorth && iszero(beta)) # happy-breakdown
             Ks.m = j
             Ks.wasbreakdown = true
             break
