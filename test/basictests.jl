@@ -724,11 +724,17 @@ end
     A = Matrix{Float64}(I, 6, 6)
     A[1, 6] = 1
     b = [ones(5); 0.0]
-    Ks = arnoldi(A, b; m = 2, tol = 0, reorth = true)
+    # This unit eigenvector gives an exact zero residual across BLAS kernels.
+    b_exact = [1.0; zeros(5)]
+    Ks = arnoldi(A, b_exact; m = 2, tol = 0, reorth = true)
     @test Ks.m == 1
     @test Ks.wasbreakdown
     @test all(isfinite, getV(Ks))
     @test all(isfinite, getH(Ks))
+
+    w_exact = expv(0.1, A, b_exact; m = 2, tol = 0, reorth = true)
+    @test all(isfinite, w_exact)
+    @test w_exact ≈ exp(0.1) * b_exact
 
     w = expv(0.1, A, b; m = 2, tol = 0, reorth = true)
     @test all(isfinite, w)
