@@ -725,6 +725,19 @@ end
     @test Q[:, 2] ≈ (t * A) \ (exp(t * A) - I) * ones(n)
 end
 
+mutable struct MatvecBudget <: AbstractMatrix{Float64}
+    data::Matrix{Float64}
+    remaining::Int
+end
+
+Base.size(A::MatvecBudget) = size(A.data)
+Base.getindex(A::MatvecBudget, i::Int, j::Int) = A.data[i, j]
+function LinearAlgebra.mul!(y::AbstractVector, A::MatvecBudget, x::AbstractVector)
+    A.remaining > 0 || error("matrix-vector call budget exhausted")
+    A.remaining -= 1
+    return mul!(y, A.data, x)
+end
+
 @testset "Time steppers reject a tol that sets a zero step" begin
     Random.seed!(1)
     A = -2I + 0.3 * randn(6, 6)
@@ -734,11 +747,27 @@ end
             NamedTuple(), (; opnorm = opnorm(A, Inf)),
             (; adaptive = true), (; tau = 0.1, adaptive = true),
         )
-        @test_throws err(0.0) expv_timestep(1.0, A, b; tol = 0.0, kw...)
+        @test_throws err(0.0) expv_timestep(1.0, MatvecBudget(A, 20), b; tol = 0.0, kw...)
     end
-    @test_throws err(-1.0e-8) phiv_timestep(1.0, A, hcat(b, b); tol = -1.0e-8)
-    @test_throws err(NaN) expv_timestep(1.0, A, b; tol = NaN)
+    @test_throws err(-1.0e-8) phiv_timestep(1.0, MatvecBudget(A, 20), hcat(b, b); tol = -1.0e-8)
+    @test_throws err(NaN) expv_timestep(1.0, MatvecBudget(A, 20), b; tol = NaN)
     @test expv_timestep(1.0, A, b; tol = 0.0, tau = 0.1) ≈ exp(A) * b
+end
+
+@testset "Time steppers accept zero tolerance for exact steps" begin
+    A = [-2.0 0.0; 0.0 -1.0]
+    b = [1.0, 2.0]
+    B = hcat(b, -A * b)
+    for adaptive in (false, true), kw in (NamedTuple(), (; opnorm = opnorm(A, Inf)))
+        @test begin
+            U = fill(NaN, 2, 2)
+            phiv_timestep!(U, [0.25, 1.0], A, B; tol = 0.0, adaptive, kw...)
+            U == hcat(b, b)
+        end
+    end
+    @test only(
+        expv_timestep(1.0, reshape([-2.0], 1, 1), [1.0]; tol = 0.0, tau = 0.25, adaptive = true)
+    ) ≈ exp(-2.0) rtol = eps(Float64)
 end
 
 @testset "PhivCache reuse (issue: cache reallocated every call)" begin
