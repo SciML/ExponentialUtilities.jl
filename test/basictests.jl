@@ -770,6 +770,28 @@ end
     ) ≈ exp(-2.0) rtol = eps(Float64)
 end
 
+@testset "Time steppers accept exact Krylov breakdown at zero tolerance" begin
+    b = [1.0, 0.0]
+    B = hcat(b, b)
+    ts = [0.25, 1.0]
+    # These systems reduce to u′ = -2u + 1 in the first coordinate.
+    expected_phi = hcat([(1 + exp(-2t)) / 2 * b for t in ts]...)
+    for (method, A) in (("Arnoldi", [-2.0 1.0; 0.0 -1.0]), ("Lanczos", [-2.0 0.0; 0.0 -1.0]))
+        @testset "$method" begin
+            expected_exp = exp(A) * b
+            for kw in (NamedTuple(), (; tau = 0.25, adaptive = true))
+                @test expv_timestep(1.0, A, b; tol = 0.0, kw...) ≈ expected_exp rtol = 8 * eps(Float64)
+                @test begin
+                    U = fill(NaN, 2, 2)
+                    # The correction uses the residual vector from the last iteration.
+                    phiv_timestep!(U, ts, A, B; tol = 0.0, correct = true, kw...)
+                    isapprox(U, expected_phi; rtol = 8 * eps(Float64))
+                end
+            end
+        end
+    end
+end
+
 @testset "PhivCache reuse (issue: cache reallocated every call)" begin
     Random.seed!(0)
     n, m, k = 40, 10, 3
