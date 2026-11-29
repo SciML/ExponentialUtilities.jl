@@ -229,7 +229,7 @@ function expv!(
         return lmul!(beta, mul!(w, Vm, expHe)) # exp(A) ≈ norm(b) * V * exp(H)e
     else
         lmul!(t, Hcopy)
-        _exponential!(Hcopy, expmethod, expwork)
+        expH = _exponential!(Hcopy, expmethod, expwork)
         # Consume the first column of exp(H) as a contiguous vector. A column
         # view of `Hcopy` (a reshape of the cache buffer) does not elide; copying
         # into the cache's `expcol` keeps the mul! input allocation-free.
@@ -237,11 +237,11 @@ function expv!(
             expcol = cache.expcol
             length(expcol) < m && resize!(expcol, m)
             @inbounds for i in 1:m
-                expcol[i] = Hcopy[i, 1]
+                expcol[i] = expH[i, 1]
             end
             return lmul!(beta, mul!(w, Vm, @view(expcol[1:m])))
         else
-            return lmul!(beta, mul!(w, Vm, @view(Hcopy[:, 1])))
+            return lmul!(beta, mul!(w, Vm, @view(expH[:, 1])))
         end
     end
 end
@@ -274,11 +274,11 @@ function expv!(
     elseif cache isa ExpvCache && promote_type(typeof(t), eltype(Hcopy)) === eltype(Hcopy)
         expwork = get_expcache!(cache, Hcopy, expmethod)
         lmul!(t, Hcopy)
-        _exponential!(Hcopy, expmethod, expwork)
+        expH = _exponential!(Hcopy, expmethod, expwork)
         expcol = cache.expcol
         length(expcol) < m && resize!(expcol, m)
         @inbounds for i in 1:m
-            expcol[i] = Hcopy[i, 1]
+            expcol[i] = expH[i, 1]
         end
         expHe = @view(expcol[1:m])
     else

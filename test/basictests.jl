@@ -895,14 +895,29 @@ end
     complex_alloc = minimum(alloc_expv(w, -0.01im, Ks, cache) for _ in 1:5)
     @test complex_alloc <= real_alloc + 4096
     @test complex_alloc <= 8192
+
+    cache = ExpvCache{ComplexF64}(m)
+    @test isempty(cache.expcache)
+    expv!(w, -0.01im, Ks; cache)
     @test length(cache.expcache) == 1
     workspace = only(cache.expcache)[2]
     expv!(w, -0.02im, Ks; cache)
+    @test length(cache.expcache) == 1
     @test only(cache.expcache)[2] === workspace
     @test_throws ArgumentError expv!(w, -0.01im, Ks; cache = zeros(m, m))
 
     Kzero = arnoldi(A, zero(b); m, ishermitian = false)
     @test iszero(expv!(fill!(w, NaN), -0.01im, Kzero; cache))
+end
+
+@testset "expv! with out-of-place exponential methods" begin
+    A = ComplexF64[0 0; 1 0]
+    b = ComplexF64[1, 0]
+    Ks = arnoldi(A, b; m = 2, ishermitian = false)
+    for expmethod in (ExpMethodNative(), ExpMethodGeneric()),
+            t in (0.1, 0.1 + 0.2im), cache in (nothing, ExpvCache{ComplexF64}(1))
+        @test expv!(similar(b), t, Ks; cache, expmethod) ≈ b + t * A * b
+    end
 end
 
 @testset "kiops at several output times" begin
