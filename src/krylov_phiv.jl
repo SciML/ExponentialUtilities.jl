@@ -228,11 +228,11 @@ function expv!(
         expHe = F.vectors * (exp.(lmul!(t, F.values)) .* conj.(@view(F.vectors[1, :])))
         return lmul!(beta, mul!(w, Vm, expHe)) # exp(A) ≈ norm(b) * V * exp(H)e
     else
+        lmul!(t, Hcopy)
         if expmethod isa ExpMethodHigham2005Base && eltype(Hcopy) <: BlasFloat
-            lmul!(t, Hcopy)
             expH = _exponential!(Hcopy, expmethod, expwork)
         else
-            expH = exponential!(t * Hcopy, expmethod)
+            expH = exponential!(Hcopy isa Matrix ? Hcopy : Matrix(Hcopy), expmethod)
         end
         # Consume the first column of exp(H) as a contiguous vector. A column
         # view of `Hcopy` (a reshape of the cache buffer) does not elide; copying

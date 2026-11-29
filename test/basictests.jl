@@ -913,6 +913,9 @@ end
 struct MatrixOnlyExpMethod end
 ExponentialUtilities.exponential!(A::Matrix{ComplexF64}, ::MatrixOnlyExpMethod) = exp(A)
 
+struct ComplexF32OnlyExpMethod end
+ExponentialUtilities.exponential!(A::StridedMatrix{ComplexF32}, ::ComplexF32OnlyExpMethod) = copyto!(A, exp(A))
+
 @testset "expv! with out-of-place exponential methods" begin
     A = ComplexF64[0 0; 1 0]
     b = ComplexF64[1, 0]
@@ -920,6 +923,16 @@ ExponentialUtilities.exponential!(A::Matrix{ComplexF64}, ::MatrixOnlyExpMethod) 
     for expmethod in (ExpMethodNative(), ExpMethodGeneric(), MatrixOnlyExpMethod()),
             t in (0.1, 0.1 + 0.2im), cache in (nothing, ExpvCache{ComplexF64}(1))
         @test expv!(similar(b), t, Ks; cache, expmethod) ≈ b + t * A * b
+    end
+
+    A32 = ComplexF32[0 0; 1 0]
+    b32 = ComplexF32[1, 0]
+    Ks32 = arnoldi(A32, b32; m = 2, ishermitian = false)
+    t = 0.125
+    for cache in (nothing, ExpvCache{ComplexF32}(1))
+        expmethod = ComplexF32OnlyExpMethod()
+        @test expv!(similar(b32), t, Ks32; cache, expmethod) ≈ b32 + t * A32 * b32
+        @test expv(t, A32, b32; m = 2, ishermitian = false, cache, expmethod) ≈ b32 + t * A32 * b32
     end
 
     A16 = ComplexF16[1 0; 1 1]
