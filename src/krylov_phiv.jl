@@ -166,6 +166,12 @@ function expv(
     w = Vector{promote_type(Tt, T)}(undef, n)
     return expv!(w, t, Ks; kwargs...)
 end
+function _expv_dim1!(w, t, beta, V, H)
+    copyto!(w, @view(V[:, 1]))
+    lmul!(exp(t * H[1, 1]), w)
+    return lmul!(beta, w)
+end
+
 """
     expv!(w,t,Ks[;cache]) -> w
 
@@ -221,6 +227,7 @@ function expv!(
         throw(ArgumentError("Cache must be an ExpvCache"))
     end
     copyto!(Hcopy, @view(H[1:m, :]))
+    m == 1 && return _expv_dim1!(w, t, beta, V, Hcopy)
     Vm = @view(V[:, 1:m])
     if U <: BlasFloat && ishermitian(Hcopy)
         # Optimize the case for symtridiagonal H
@@ -267,6 +274,7 @@ function expv!(
         return w
     end
     copyto!(cache, @view(H[1:m, :]))
+    m == 1 && return _expv_dim1!(w, t, beta, V, cache)
     if U <: BlasFloat && ishermitian(cache)
         # Optimize the case for symtridiagonal H
         F = eigen!(U <: Real ? SymTridiagonal(real(cache)) : Hermitian(cache))
@@ -300,6 +308,7 @@ function ExponentialUtilities.expv!(
         return w
     end
     copyto!(cache, @view(H[1:m, :]))
+    m == 1 && return _expv_dim1!(w, t, beta, V, cache)
     if ishermitian(cache)
         # Optimize the case for symtridiagonal H
         F = eigen!(U <: Real ? SymTridiagonal(real(cache)) : Hermitian(cache))
@@ -335,6 +344,7 @@ function ExponentialUtilities.expv!(
         return w
     end
     copyto!(cache, @view(H[1:m, :]))
+    m == 1 && return _expv_dim1!(w, t, beta, V, cache)
     if ishermitian(cache)
         # Optimize the case for symtridiagonal H
         F = eigen!(U <: Real ? SymTridiagonal(real(cache)) : Hermitian(cache))

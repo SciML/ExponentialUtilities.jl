@@ -723,6 +723,46 @@ end
     t = 0.1
     Q = phiv(t, A, ones(n), 10)
     @test Q[:, 2] ≈ (t * A) \ (exp(t * A) - I) * ones(n)
+
+    # Test reorthogonalisation with large, stiff, non-normal matrix
+    Random.seed!(0)
+    n = 20
+    m = 5
+    A = zeros(2n, 2n)
+    @views(A[1:n, (n + 1):2n]) .= 1.0e10 .* randn(n, n)
+    @views(A[(n + 1):2n, (n + 1):2n]) .= randn(n, n)
+    @views(A[1:n, 1:n]) .= randn(n, n)
+    b = randn(2n)
+    Ks = arnoldi(A, b; m = m, reorth = false)
+    V1 = getV(Ks)[:, 1:Ks.m]
+    Ks = arnoldi(A, b; m = m, reorth = true)
+    V2 = getV(Ks)[:, 1:Ks.m]
+    # first vectors are equal
+    @test V1[:, 1] ≈ V2[:, 1]
+    # non-reorth Arnoldi leads to poor orthogonalisation while reorth keeps this to near machine precision
+    @test norm(V1' * V1 - I) > 100eps(Float64) && norm(V2' * V2 - I) < 100eps(Float64)
+
+end
+
+@testset "Happy breakdown after Arnoldi reorthogonalisation" begin
+    A = Matrix{Float64}(I, 6, 6)
+    A[1, 6] = 1
+    b = [ones(5); 0.0]
+    # This unit eigenvector gives an exact zero residual across BLAS kernels.
+    b_exact = [1.0; zeros(5)]
+    Ks = arnoldi(A, b_exact; m = 2, tol = 0, reorth = true)
+    @test Ks.m == 1
+    @test Ks.wasbreakdown
+    @test all(isfinite, getV(Ks))
+    @test all(isfinite, getH(Ks))
+
+    w_exact = expv(0.1, A, b_exact; m = 2, tol = 0, reorth = true)
+    @test all(isfinite, w_exact)
+    @test w_exact ≈ exp(0.1) * b_exact
+
+    w = expv(0.1, A, b; m = 2, tol = 0, reorth = true)
+    @test all(isfinite, w)
+    @test w ≈ exp(0.1 * A) * b
 end
 
 @testset "PhivCache reuse (issue: cache reallocated every call)" begin
