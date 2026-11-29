@@ -163,7 +163,10 @@ internally.
   - `tau`: initial internal step size. `0` selects an estimate.
   - `m`: maximum Krylov dimension per internal step.
   - `tol`: requested relative tolerance for adaptive stepping, also used to estimate
-    `tau` when it is `0`. Must be positive unless `tau` is given and `adaptive = false`.
+    `tau` when it is `0`. It must be positive when estimating an automatic step
+    without Krylov breakdown or adapting a step with a nonzero projected error
+    estimate. A Krylov breakdown or a supplied step with zero projected error
+    can be accepted with `tol = 0`.
   - `opnorm`: `nothing`, a scalar bound, or callable `(A, Inf) -> bound`.
   - `adaptive`: enable joint step-size and Krylov-dimension adaptation.
   - `iop`, `correct`, `caches`, `delta`, `ishermitian`, `gamma`, `NA`, and
@@ -269,10 +272,6 @@ function phiv_timestep!(
         gamma::Real = 0.8, NA::Int = 0,
         verbose = false
     ) where {T <: Number, tType <: Real}
-    # A zero `tol` seeds a zero step, so time never advances
-    if !(tol > 0) && (adaptive || iszero(tau))
-        throw(ArgumentError(lazy"tol must be positive when it sets or adapts the step size, got $tol"))
-    end
     # The adaptive tolerance is `tol` times a scalar operator-norm scale of `A`.
     # By default (`opnorm === nothing`) that scale is estimated matrix-free from
     # the Arnoldi Hessenberg on the first Krylov step (below): it needs no
@@ -282,32 +281,14 @@ function phiv_timestep!(
     # a scalar (a precomputed norm or bound) or a function `opnorm(A, Inf)`
     # overrides that estimate and additionally seeds the initial `tau`.
     arnoldi_scale = opnorm === nothing
-    abstol = nothing
-    if !arnoldi_scale
-        opn = opnorm isa Number ? opnorm : opnorm(A, Inf)
-        abstol = tol * opn
-        if iszero(tau)
-            b0norm = norm(_coeffcol(B, 1), Inf)
-            tau = 10 / opn *
-                (
-                abstol * ((m + 1) / ℯ)^(m + 1) * sqrt(2 * pi * (m + 1)) /
-                    (4 * opn * b0norm)
-            )^(1 / m)
-            verbose && println("Initial time step unspecified, chosen to be $tau")
-        end
-    end
+    opn = arnoldi_scale ? nothing : (opnorm isa Number ? opnorm : opnorm(A, Inf))
+    abstol = arnoldi_scale ? nothing : tol * opn
     verbose && abstol !== nothing && println("Absolute tolerance: $abstol")
     # Initialization
     n = size(U, 1)
     issorted(ts) || sort!(ts)
     tend = ts[end]
-    # In the matrix-free default the operator-norm scale is unknown until the
-    # first Krylov step, so both `abstol` and the initial `tau` are seeded then
-    # (below). Use the whole interval as a placeholder meanwhile.
-    seed_arnoldi_tau = arnoldi_scale && iszero(tau)
-    if seed_arnoldi_tau
-        tau = tend
-    end
+    seed_tau = iszero(tau)
     p = _ncoeffs(B) - 1
     @assert length(ts) == _nsnapshots(U) "Dimension mismatch"
     @assert n == size(A, 1) == size(A, 2) == size(B, 1) "Dimension mismatch"
@@ -367,38 +348,40 @@ function phiv_timestep!(
         end
         # Part 2: compute ϕp(tau*A)wp using Krylov, possibly with adaptation
         arnoldi!(Ks, A, @view(W[:, end]); tol = tol, m = m, iop = iop)
-        if abstol === nothing
-            # Matrix-free default: estimate the operator norm from the Krylov
-            # Hessenberg (already the quantity the adaptation below uses), and
-            # seed the initial substep from it (Niesen-Wright (17)) rather than
-            # stepping the whole interval. Apply the adaptation safety factor
-            # because this scale is a Krylov-subspace estimate rather than an
-            # operator-norm bound. Both are set on the first step only.
-            opn = LinearAlgebra.opnorm(getH(Ks), 1)
-            abstol = tol * opn
-            if seed_arnoldi_tau
-                b0norm = norm(_coeffcol(B, 1), Inf)
-                tau = min(
-                    tend - t,
-                    gamma * 10 / opn * (
-                        abstol * ((m + 1) / ℯ)^(m + 1) * sqrt(2 * pi * (m + 1)) /
-                            (4 * opn * b0norm)
-                    )^(1 / m)
-                )
-            end
-            verbose && println("Absolute tolerance (Arnoldi estimate): $abstol")
-        end
         # A zero Krylov vector spans an invariant subspace too, and its term is exactly zero.
         breakdown = Ks.wasbreakdown || iszero(Ks.beta)
+        if abstol === nothing && !breakdown
+            # In the matrix-free default, estimate the scale once from the Hessenberg.
+            opn = LinearAlgebra.opnorm(getH(Ks), 1)
+            abstol = tol * opn
+            verbose && println("Absolute tolerance (Arnoldi estimate): $abstol")
+        end
         if breakdown
             tau = tend - t
+        elseif seed_tau
+            # A zero tolerance would seed a zero step and time would never advance.
+            tol > 0 || throw(ArgumentError(lazy"tol must be positive when it sets or adapts the step size, got $tol"))
+            b0norm = norm(_coeffcol(B, 1), Inf)
+            # Apply the adaptation safety factor to the Hessenberg-based estimate.
+            tau = (arnoldi_scale ? gamma * 10 : 10) / opn * (
+                abstol * ((m + 1) / ℯ)^(m + 1) * sqrt(2 * pi * (m + 1)) /
+                    (4 * opn * b0norm)
+            )^(1 / m)
+            if arnoldi_scale
+                tau = min(tend - t, tau)
+            else
+                verbose && println("Initial time step unspecified, chosen to be $tau")
+                t + tau > tend && (tau = tend - t)
+            end
         end
+        seed_tau = false
         _, epsilon = _phiv!(P, tau, Ks, p + 1, phiv_cache, correct, ExpMethodHigham2005Base())
         verbose && println("t = $t, m = $m, tau = $tau, error estimate = $epsilon")
         # A happy breakdown means the Krylov subspace is already A-invariant, so
         # `_phiv!` is exact and the error estimate carries no information to adapt on:
         # `m` no longer changes it, which would leave `kappa == 1` below.
-        if adaptive && !breakdown
+        if adaptive && !breakdown && !iszero(epsilon)
+            tol > 0 || throw(ArgumentError(lazy"tol must be positive when it sets or adapts the step size, got $tol"))
             omega = (tend / tau) * (epsilon / abstol)
             epsilon_old = epsilon
             m_old = m
