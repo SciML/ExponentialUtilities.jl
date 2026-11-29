@@ -910,13 +910,33 @@ end
     @test iszero(expv!(fill!(w, NaN), -0.01im, Kzero; cache))
 end
 
+struct MatrixOnlyExpMethod end
+ExponentialUtilities.exponential!(A::Matrix{ComplexF64}, ::MatrixOnlyExpMethod) = exp(A)
+
 @testset "expv! with out-of-place exponential methods" begin
     A = ComplexF64[0 0; 1 0]
     b = ComplexF64[1, 0]
     Ks = arnoldi(A, b; m = 2, ishermitian = false)
-    for expmethod in (ExpMethodNative(), ExpMethodGeneric()),
+    for expmethod in (ExpMethodNative(), ExpMethodGeneric(), MatrixOnlyExpMethod()),
             t in (0.1, 0.1 + 0.2im), cache in (nothing, ExpvCache{ComplexF64}(1))
         @test expv!(similar(b), t, Ks; cache, expmethod) ≈ b + t * A * b
+    end
+
+    A16 = ComplexF16[1 0; 1 1]
+    b16 = ComplexF16[1, 0]
+    Ks16 = arnoldi(A16, b16; m = 2, ishermitian = false)
+    for t in (Float16(0.125), ComplexF16(0.125, 0.25)),
+            cache in (nothing, ExpvCache{ComplexF16}(1))
+        w = zeros(ComplexF32, 2)
+        expected = exp(ComplexF64(t)) * ComplexF64[1, t]
+        @test expv!(w, t, Ks16; cache, expmethod = ExpMethodNative()) ≈ expected atol = 12eps(Float32) rtol = 0
+    end
+
+    Aint = ComplexF64[1 0; 1 1]
+    Ksint = arnoldi(Aint, b; m = 2, ishermitian = false)
+    for t in (1, im), expmethod in (ExpMethodNative(), ExpMethodGeneric())
+        cache = ExpvCache{Complex{Int}}(1)
+        @test expv!(similar(b), t, Ksint; cache, expmethod) ≈ exp(t) * ComplexF64[1, t]
     end
 end
 

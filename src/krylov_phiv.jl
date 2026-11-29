@@ -228,12 +228,16 @@ function expv!(
         expHe = F.vectors * (exp.(lmul!(t, F.values)) .* conj.(@view(F.vectors[1, :])))
         return lmul!(beta, mul!(w, Vm, expHe)) # exp(A) ≈ norm(b) * V * exp(H)e
     else
-        lmul!(t, Hcopy)
-        expH = _exponential!(Hcopy, expmethod, expwork)
+        if expmethod isa ExpMethodHigham2005Base && eltype(Hcopy) <: BlasFloat
+            lmul!(t, Hcopy)
+            expH = _exponential!(Hcopy, expmethod, expwork)
+        else
+            expH = exponential!(t * Hcopy, expmethod)
+        end
         # Consume the first column of exp(H) as a contiguous vector. A column
         # view of `Hcopy` (a reshape of the cache buffer) does not elide; copying
         # into the cache's `expcol` keeps the mul! input allocation-free.
-        if cache isa ExpvCache
+        if cache isa ExpvCache && expH === Hcopy
             expcol = cache.expcol
             length(expcol) < m && resize!(expcol, m)
             @inbounds for i in 1:m
@@ -271,7 +275,8 @@ function expv!(
         # Optimize the case for symtridiagonal H
         F = eigen!(U <: Real ? SymTridiagonal(real(Hcopy)) : Hermitian(Hcopy))
         expHe = F.vectors * (exp.(t * F.values) .* conj.(@view(F.vectors[1, :])))
-    elseif cache isa ExpvCache && promote_type(typeof(t), eltype(Hcopy)) === eltype(Hcopy)
+    elseif cache isa ExpvCache && expmethod isa ExpMethodHigham2005Base &&
+            eltype(Hcopy) <: BlasFloat && promote_type(typeof(t), eltype(Hcopy)) === eltype(Hcopy)
         expwork = get_expcache!(cache, Hcopy, expmethod)
         lmul!(t, Hcopy)
         expH = _exponential!(Hcopy, expmethod, expwork)
