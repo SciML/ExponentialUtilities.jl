@@ -1,4 +1,5 @@
 module ExponentialUtilities
+import Base.Cartesian: @nif
 import LinearAlgebra
 import LinearAlgebra: Diagonal, Hermitian, I, SingularException,
     SymTridiagonal, UniformScaling, axpy!, diagind, diagview, dot, eigen!,
@@ -64,7 +65,7 @@ include("precompile.jl")
 export phi, phi!, KrylovSubspace, arnoldi, arnoldi!, lanczos!, ExpvCache, PhivCache,
     expv, expv!, phiv, phiv!, kiops, expv_timestep, expv_timestep!, phiv_timestep,
     phiv_timestep!,
-    StegrCache, PhiPadeCache, get_subspace_cache, exponential!
+    StegrCache, PhiPadeCache, get_subspace_cache, exponential!, exponential
 export ExpMethodHigham2005,
     ExpMethodHigham2005Base, ExpMethodGeneric, ExpMethodNative,
     ExpMethodDiagonalization

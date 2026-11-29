@@ -2,7 +2,8 @@ using Test, LinearAlgebra, Random, SparseArrays, ExponentialUtilities
 using ExponentialUtilities: getH, getV, exponential!, ExpMethodNative,
     ExpMethodDiagonalization, ExpMethodHigham2005, ExpMethodGeneric,
     ExpMethodHigham2005Base, alloc_mem
-using ForwardDiff, StaticArrays, DoubleFloats
+using ForwardDiff, StaticArrays, DoubleFloats, FixedSizeArrays
+using GenericSchur
 using JLArrays
 
 @testset "alloc_mem public API" begin
@@ -79,6 +80,90 @@ end
     end
 end
 
+@testset "ExpMethodHigham2005 picks the kernel for the norm" begin
+    method = ExpMethodHigham2005(false)
+    rho = ExponentialUtilities.RHO_V
+    B = [0.5 0.25; -0.5 0.5]  # opnorm(r * B, 1) == r exactly
+    for d in 1:4
+        for r in (d == 1 ? 0.0 : rho[d - 1], prevfloat(rho[d]))
+            A = r * B
+            @test opnorm(A, 1) == r
+            cache, _ = alloc_mem(A, method)
+            @test exponential!(copy(A), method) ==
+                ExponentialUtilities.exp_gen!(cache, copy(A), Val(d))
+        end
+    end
+    # Degree 13 on 2^-s * A, squared s times, for nA in [rho[5] * 2^(s - 1), rho[5] * 2^s).
+    # A rotation generator keeps exp(A) bounded at these norms.
+    C = [0.0 1.0; -1.0 0.0]  # opnorm(r * C, 1) == r exactly
+    for s in 0:12
+        for r in (s == 0 ? rho[4] : ldexp(rho[5], s - 1), prevfloat(ldexp(rho[5], s)))
+            A = r * C
+            @test opnorm(A, 1) == r
+            @test ExponentialUtilities.pade13_squarings(r) == s
+            @test invoke(ExponentialUtilities.pade13_squarings, Tuple{Any}, r) == s
+            cache, _ = alloc_mem(A, method)
+            X = ExponentialUtilities.exp_gen!(cache, ldexp.(A, -s), Val(5))
+            for _ in 1:s
+                X = X * X
+            end
+            @test exponential!(copy(A), method) == X
+        end
+    end
+end
+
+@testset "ExpMethodHigham2005 accuracy at small norms" begin
+    rng = Xoshiro(0)
+    for r in (0.0, 0.01, 0.1, 0.5, 1.0, 3.0), _ in 1:5
+        A = randn(rng, 6, 6)
+        A *= r / opnorm(A, 1)
+        expA = exp(A)
+        @test exponential!(copy(A)) ≈ expA rtol = 5.0e-15
+        @test exponential!(Float32.(A)) ≈ expA rtol = 2.0e-6
+        @test exponential!(big.(A)) ≈ exponential!(big.(A), ExpMethodGeneric())
+    end
+end
+
+@testset "ExpMethodHigham2005 picks the kernel for the balanced matrix" begin
+    rng = Xoshiro(1)
+    method = ExpMethodHigham2005(true)
+    function kernel_choice(nA)
+        d = findfirst(r -> nA < r, ExponentialUtilities.RHO_V)
+        return d === nothing ?
+            (d = 5, s = ExponentialUtilities.pade13_squarings(nA)) : (d = d, s = 0)
+    end
+    discriminates = false
+    for _ in 1:10
+        D = Diagonal(exp10.(2 .* randn(rng, 6)))
+        A = D * (0.5 .* randn(rng, 6, 6)) / D
+        cache, _ = alloc_mem(A, method)
+        Ab, bal = GenericSchur.balance!(copy(A))
+        # Dense matrices never permute under balancing, and bal.D holds powers
+        # of two, so undoing the similarity is exact and `==` does not flake.
+        @test bal.ilo == 1 && bal.ihi == size(A, 1)
+        k = kernel_choice(opnorm(Ab, 1))
+        X = k.s > 0 ?
+            ExponentialUtilities.exp_pade13!(cache, Ab, k.s) :
+            ExponentialUtilities.exp_gen!(cache, Ab, Val(k.d))
+        @test exponential!(copy(A), method) == Diagonal(bal.D) * X / Diagonal(bal.D)
+        # measured normwise noise floor ~7e-15 on these draws, so 1e-13 keeps >10x margin
+        @test exponential!(copy(A), method) ≈ exp(A) rtol = 1.0e-13
+        discriminates |= kernel_choice(opnorm(A, 1)) != k
+    end
+    @test discriminates
+end
+
+@testset "ExpMethodHigham2005 at norms beyond 2^8 * 5.4" begin
+    @test exponential!(fill(-1.0e10, 1, 1)) == fill(0.0, 1, 1)
+    rng = Xoshiro(2)
+    for r in (2.0e3, 1.0e4, 1.0e5), _ in 1:3
+        A = randn(rng, 6, 6)
+        A = (A - A') / 2  # exp(A) is orthogonal, so it stays representable
+        A *= r / opnorm(A, 1)
+        @test exponential!(copy(A)) ≈ exp(A) rtol = 1.0e-10
+    end
+end
+
 #
 #@testset "Exp" begin
 #    n = 100
@@ -95,6 +180,15 @@ end
 #
 #
 exp_generic(A) = exponential!(copy(A), ExpMethodGeneric())
+@testset "exponential leaves its input unchanged" begin
+    A = [0.1 0.4 -0.2; 0.3 -0.5 0.1; 0.0 0.2 0.3]
+    A0 = copy(A)
+    @test exponential(A) ≈ exp(A0)
+    @test exponential(A, ExpMethodGeneric()) ≈ exp(A0)
+    @test exponential(A, ExpMethodHigham2005(), alloc_mem(A, ExpMethodHigham2005())) ≈ exp(A0)
+    @test A == A0
+    @test exponential(SMatrix{3, 3}(A)) ≈ exp(A0)
+end
 @testset "exp_generic" begin
     for n in [5, 10, 30, 50, 100, 500]
         M = rand(n, n)
@@ -133,6 +227,21 @@ end
         # ForwardDiff widens this Jacobian, but the balancing and Padé arithmetic
         # retain the static matrix's precision; use the primal type's bound.
         @test J ≈ Jref rtol = sqrt(eps(T))
+    end
+end
+
+# Immutable array type; duals take the lu! fallback (#306)
+@testset "ExpMethodHigham2005 on FixedSizeArrays" begin
+    Random.seed!(306)
+    A = 3 .* rand(4, 4) # needs squaring
+    E = exponential!(FixedSizeMatrix(A))
+    @test E isa FixedSizeMatrix{Float64}
+    @test E ≈ exp(A)
+
+    Jref = ForwardDiff.jacobian(exp_generic, A)
+    for method in (ExpMethodHigham2005(true), ExpMethodHigham2005(false), ExpMethodHigham2005Base())
+        J = ForwardDiff.jacobian(x -> exponential!(FixedSizeMatrix(x), method), A)
+        @test J ≈ Jref
     end
 end
 
@@ -877,6 +986,8 @@ end
 end
 
 @testset "Alternative Lanczos expv Interface" begin
+    # Fixed seed so this input exercises the absolute bound.
+    Random.seed!(903)
     n = 300
     m = 30
 
@@ -886,7 +997,9 @@ end
 
     atol = 1.0e-10
     rtol = 1.0e-10
-    w = expv(-im, dt * A, b, m = m, tol = atol, rtol = rtol, mode = :error_estimate)
+    # Assertion below is absolute-only; request the same from the solver so the
+    # stopping rule is atol (not atol + rtol*norm(b)).
+    w = expv(-im, dt * A, b, m = m, tol = atol, rtol = 0.0, mode = :error_estimate)
 
     function fullexp(A, v)
         # a distinct name: assigning to `w` here would capture and overwrite
