@@ -380,7 +380,8 @@ function phiv_timestep!(
         end
         seed_tau = false
         _check_timestep_progress(t, tau)
-        _, epsilon = _phiv!(P, tau, Ks, p + 1, phiv_cache, correct, ExpMethodHigham2005Base())
+        zero_tol = supplied_tau_at_zero_tol && !breakdown ? tol : nothing
+        _, epsilon = _phiv!(P, tau, Ks, p + 1, phiv_cache, correct, ExpMethodHigham2005Base(), zero_tol)
         verbose && println("t = $t, m = $m, tau = $tau, error estimate = $epsilon")
         # A happy breakdown means the Krylov subspace is already A-invariant, so
         # `_phiv!` is exact and the error estimate carries no information to adapt on:
@@ -434,7 +435,7 @@ function phiv_timestep!(
         while snapshot <= length(ts) && t + tau >= ts[snapshot]
             tau_snapshot = ts[snapshot] - t
             u_snapshot = _snapshotcol(U, snapshot)
-            _phiv!(P, tau_snapshot, Ks, p + 1, phiv_cache, correct, ExpMethodHigham2005Base())
+            _phiv!(P, tau_snapshot, Ks, p + 1, phiv_cache, correct, ExpMethodHigham2005Base(), zero_tol)
             lmul!(tau_snapshot^p, copyto!(u_snapshot, @view(P[:, end - 1])))
             @inbounds for l in 1:(p - 1) # compute cl = tau^l/l!
                 coeffs[l + 1] = coeffs[l] * tau_snapshot / l

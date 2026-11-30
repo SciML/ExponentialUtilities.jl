@@ -619,7 +619,7 @@ end
 
 function _phiv!(
         w::AbstractMatrix, t::Number, Ks::KrylovSubspace{T, U}, k::Integer,
-        cache, correct, expmethod
+        cache, correct, expmethod, zero_tol = nothing
     ) where {T <: Number, U <: Number}
     m, beta, V, H = Ks.m, Ks.beta, getV(Ks), getH(Ks)
     @assert size(w, 1) == size(V, 1) "Dimension mismatch"
@@ -653,6 +653,20 @@ function _phiv!(
             axpy!(betah * C2[end, i + 1], vlast, @view(w[:, i]))
         end
     end
-    err = abs(beta * H[end, end] * t * C2[end, end])
+    residual, phi = H[end, end], C2[end, end]
+    product = beta * residual * t * phi
+    err = abs(product)
+    if zero_tol !== nothing && iszero(err) && !iszero(residual) && !iszero(t) && !iszero(phi)
+        # Widen the product to distinguish premature underflow from a correction
+        # that would round away in the projected result.
+        recovered = convert(typeof(product), widen(beta) * widen(residual) * widen(t) * widen(phi))
+        if !iszero(recovered)
+            projected = @view(w[:, end - 1])
+            vlast = @view(V[:, end])
+            if any(convert.(eltype(w), muladd.(recovered, vlast, projected)) .!= projected)
+                throw(ArgumentError(lazy"tol must be positive when it sets or adapts the step size, got $zero_tol"))
+            end
+        end
+    end
     return w, err
 end
