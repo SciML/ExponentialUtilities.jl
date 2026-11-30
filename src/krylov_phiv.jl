@@ -609,9 +609,9 @@ function phiv!(
         cache = nothing, correct = false,
         errest = false, expmethod = ExpMethodHigham2005Base()
     )
-    w, err = _phiv!(w, t, Ks, k, cache, correct, expmethod)
+    w, err, _ = _phiv!(w, t, Ks, k, cache, correct, expmethod)
     # Split the error estimate out into an internal helper that always returns
-    # `(w, err)`: returning either `w` or `(w, err)` from `phiv!` directly makes
+    # a tuple: returning either `w` or `(w, err)` from `phiv!` directly makes
     # the return type a union, which boxes (an allocation) at internal callers
     # such as `phiv_timestep!` that always request the estimate.
     return errest ? (w, err) : w
@@ -619,7 +619,7 @@ end
 
 function _phiv!(
         w::AbstractMatrix, t::Number, Ks::KrylovSubspace{T, U}, k::Integer,
-        cache, correct, expmethod, zero_tol = nothing
+        cache, correct, expmethod, check_underflow = false
     ) where {T <: Number, U <: Number}
     m, beta, V, H = Ks.m, Ks.beta, getV(Ks), getH(Ks)
     @assert size(w, 1) == size(V, 1) "Dimension mismatch"
@@ -627,7 +627,7 @@ function _phiv!(
     if iszero(beta)
         # As in `expv!`: V and H are never filled for a zero input, and the result is zero.
         w .= false
-        return w, abs(beta * zero(U) * t * zero(eltype(w)))
+        return w, abs(beta * zero(U) * t * zero(eltype(w))), nothing
     end
     if isnothing(cache)
         cache = PhivCache(w, m, k)
@@ -656,17 +656,10 @@ function _phiv!(
     residual, phi = H[end, end], C2[end, end]
     product = beta * residual * t * phi
     err = abs(product)
-    if zero_tol !== nothing && iszero(err) && !iszero(residual) && !iszero(t) && !iszero(phi)
-        # Widen the product to distinguish premature underflow from a correction
-        # that would round away in the projected result.
-        recovered = convert(typeof(product), widen(beta) * widen(residual) * widen(t) * widen(phi))
-        if !iszero(recovered)
-            projected = @view(w[:, end - 1])
-            vlast = @view(V[:, end])
-            if any(convert.(eltype(w), muladd.(recovered, vlast, projected)) .!= projected)
-                throw(ArgumentError(lazy"tol must be positive when it sets or adapts the step size, got $zero_tol"))
-            end
-        end
+    recovered = nothing
+    if check_underflow && iszero(err) && !iszero(residual) && !iszero(t) && !iszero(phi)
+        # The time stepper applies its output scaling before rounding this correction.
+        recovered = widen(beta) * widen(residual) * widen(t) * widen(phi)
     end
-    return w, err
+    return w, err, recovered
 end

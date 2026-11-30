@@ -380,8 +380,8 @@ function phiv_timestep!(
         end
         seed_tau = false
         _check_timestep_progress(t, tau)
-        zero_tol = supplied_tau_at_zero_tol && !breakdown ? tol : nothing
-        _, epsilon = _phiv!(P, tau, Ks, p + 1, phiv_cache, correct, ExpMethodHigham2005Base(), zero_tol)
+        check_underflow = supplied_tau_at_zero_tol && !breakdown
+        _, epsilon, recovered = _phiv!(P, tau, Ks, p + 1, phiv_cache, correct, ExpMethodHigham2005Base(), check_underflow)
         verbose && println("t = $t, m = $m, tau = $tau, error estimate = $epsilon")
         # A happy breakdown means the Krylov subspace is already A-invariant, so
         # `_phiv!` is exact and the error estimate carries no information to adapt on:
@@ -417,7 +417,7 @@ function phiv_timestep!(
                 _check_timestep_progress(t, tau)
                 # Compute ϕp(tau*A)wp using the new parameters
                 arnoldi!(Ks, A, @view(W[:, end]); tol = tol, m = m, iop = iop)
-                _, epsilon_new = _phiv!(P, tau, Ks, p + 1, phiv_cache, correct, ExpMethodHigham2005Base())
+                _, epsilon_new, _ = _phiv!(P, tau, Ks, p + 1, phiv_cache, correct, ExpMethodHigham2005Base())
                 epsilon, epsilon_old = epsilon_new, epsilon
                 omega = (tend / tau) * (epsilon / abstol)
                 verbose && println("  * m = $m, tau = $tau, error estimate = $epsilon")
@@ -431,11 +431,12 @@ function phiv_timestep!(
         @views @inbounds for j in 0:(p - 1)
             axpy!(coeffs[j + 1], W[:, j + 1], u)
         end
+        _check_timestep_correction(u, Ks, tau, p, recovered, tol)
         # Fill out all snapshots in between the current step
         while snapshot <= length(ts) && t + tau >= ts[snapshot]
             tau_snapshot = ts[snapshot] - t
             u_snapshot = _snapshotcol(U, snapshot)
-            _phiv!(P, tau_snapshot, Ks, p + 1, phiv_cache, correct, ExpMethodHigham2005Base(), zero_tol)
+            _, _, recovered_snapshot = _phiv!(P, tau_snapshot, Ks, p + 1, phiv_cache, correct, ExpMethodHigham2005Base(), check_underflow)
             lmul!(tau_snapshot^p, copyto!(u_snapshot, @view(P[:, end - 1])))
             @inbounds for l in 1:(p - 1) # compute cl = tau^l/l!
                 coeffs[l + 1] = coeffs[l] * tau_snapshot / l
@@ -443,6 +444,7 @@ function phiv_timestep!(
             @views @inbounds for j in 0:(p - 1)
                 axpy!(coeffs[j + 1], W[:, j + 1], u_snapshot)
             end
+            _check_timestep_correction(u_snapshot, Ks, tau_snapshot, p, recovered_snapshot, tol)
             snapshot += 1
         end
 
@@ -454,6 +456,19 @@ function phiv_timestep!(
     return U
 end
 # Helper functions for phiv_timestep!
+function _check_timestep_correction(u, Ks, tau, p, recovered, tol)
+    recovered === nothing && return nothing
+    scale = recovered * widen(float(tau))^p
+    vlast = @view(Ks.V[:, Ks.m + 1])
+    # Compare the rounded output on the host, including for a device-backed basis.
+    for (value, direction) in zip(Array(u), Array(vlast))
+        if convert(eltype(u), widen(value) + scale * widen(direction)) != value
+            throw(ArgumentError(lazy"tol must be positive when it sets or adapts the step size, got $tol"))
+        end
+    end
+    return nothing
+end
+
 @inline function _check_timestep_progress(t, tau)
     (tau > 0 && t + tau != t) ||
         throw(ArgumentError(lazy"step size must be positive and advance time, got tau = $tau at t = $t"))
