@@ -792,6 +792,24 @@ end
     end
 end
 
+@testset "Time steppers require a step that advances time" begin
+    A = [0.0 0.25; 0.25 0.0]
+    b = [1.0, 0.0]
+    tiny = nextfloat(0.0)
+    step_error = ArgumentError("step size must be finite, positive, and advance time, got tau = 0.0 at t = 0.0")
+    scale_error = ArgumentError("scaled tolerance must be finite and positive when adapting the step size, got 0.0")
+
+    @test_throws step_error expv_timestep(1.0, MatvecBudget(A, 20), b; m = 1, tol = tiny)
+    @test_throws scale_error expv_timestep(
+        1.0, MatvecBudget(A, 20), b; m = 1, tol = tiny, tau = 0.25, adaptive = true
+    )
+    A_large = [0.0 2.5e149; 2.5e149 0.0]
+    @test_throws step_error expv_timestep(1.0e-150, MatvecBudget(A_large, 20), [1.0e160, 0.0]; m = 1)
+
+    # The residual norm is 0.25, but its product with the step rounds to zero.
+    @test expv_timestep(tiny, MatvecBudget(A, 20), b; m = 1, tol = 0.0, tau = tiny, adaptive = true) == b
+end
+
 @testset "PhivCache reuse (issue: cache reallocated every call)" begin
     Random.seed!(0)
     n, m, k = 40, 10, 3
