@@ -862,6 +862,26 @@ end
     @test only(phiv_timestep!(U, [t], A, B; tau = t / 2, tol = 0.0, adaptive = true)) ≈ expected rtol = 4 * eps(Float64)
 end
 
+@testset "Zero tolerance checks corrections at the timestep output scale" begin
+    beta = 2.0^-830
+    B = hcat(zeros(2), [beta, 0.0])
+    A = [1.7e52 0.0; 1.0e-80 0.0]
+    t = 1.0e-50
+    @test begin
+        result = phiv_timestep(t, MatvecBudget(A, 20), B; m = 1, tau = t, tol = 0.0, correct = true)
+        # Allow a few ulps around the measured finite merge-base result.
+        isapprox(result[1], 5.5554162019527474e-229; rtol = 4 * eps(Float64)) && iszero(result[2])
+    end
+
+    A = [0.0 0.0; 1.0e-100 0.0]
+    t = 1.0e20
+    err = ArgumentError("tol must be positive when it sets or adapts the step size, got 0.0")
+    # The analytic second component beta * A[2, 1] * t^2 / 2 is representable.
+    @test_throws err phiv_timestep(
+        t, MatvecBudget(A, 20), B; m = 1, tau = t, tol = 0.0, correct = true, adaptive = true
+    )
+end
+
 @testset "PhivCache reuse (issue: cache reallocated every call)" begin
     Random.seed!(0)
     n, m, k = 40, 10, 3
