@@ -824,6 +824,20 @@ end
     end
 end
 
+@testset "Exact breakdown retains supplied steps at zero tolerance" begin
+    A = reshape([1000.0], 1, 1)
+    b = [2.0^-996]
+    expected = setprecision(BigFloat, 256) do
+        Float64(exp(big(1000)) * big(2)^(-996))
+    end
+    for adaptive in (false, true)
+        # Two Float64 projections at exp(500) accumulate about 2.4e-14 relative rounding error.
+        @test only(
+            expv_timestep(1.0, MatvecBudget(A, 20), b; tau = 0.5, tol = 0.0, adaptive)
+        ) ≈ expected rtol = 256 * eps(Float64)
+    end
+end
+
 @testset "PhivCache reuse (issue: cache reallocated every call)" begin
     Random.seed!(0)
     n, m, k = 40, 10, 3
