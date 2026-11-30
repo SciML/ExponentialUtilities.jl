@@ -375,6 +375,7 @@ function phiv_timestep!(
             end
         end
         seed_tau = false
+        _check_timestep_progress(t, tau)
         _, epsilon = _phiv!(P, tau, Ks, p + 1, phiv_cache, correct, ExpMethodHigham2005Base())
         verbose && println("t = $t, m = $m, tau = $tau, error estimate = $epsilon")
         # A happy breakdown means the Krylov subspace is already A-invariant, so
@@ -382,6 +383,8 @@ function phiv_timestep!(
         # `m` no longer changes it, which would leave `kappa == 1` below.
         if adaptive && !breakdown && !iszero(epsilon)
             tol > 0 || throw(ArgumentError(lazy"tol must be positive when it sets or adapts the step size, got $tol"))
+            (isfinite(abstol) && abstol > 0) ||
+                throw(ArgumentError(lazy"scaled tolerance must be finite and positive when adapting the step size, got $abstol"))
             omega = (tend / tau) * (epsilon / abstol)
             epsilon_old = epsilon
             m_old = m
@@ -406,6 +409,7 @@ function phiv_timestep!(
                 )
                 m, m_old = m_new, m
                 tau, tau_old = tau_new, tau
+                _check_timestep_progress(t, tau)
                 # Compute ϕp(tau*A)wp using the new parameters
                 arnoldi!(Ks, A, @view(W[:, end]); tol = tol, m = m, iop = iop)
                 _, epsilon_new = _phiv!(P, tau, Ks, p + 1, phiv_cache, correct, ExpMethodHigham2005Base())
@@ -445,6 +449,12 @@ function phiv_timestep!(
     return U
 end
 # Helper functions for phiv_timestep!
+@inline function _check_timestep_progress(t, tau)
+    (isfinite(tau) && tau > 0 && t + tau > t) ||
+        throw(ArgumentError(lazy"step size must be finite, positive, and advance time, got tau = $tau at t = $t"))
+    return nothing
+end
+
 function _phiv_timestep_adapt(
         m, tau, epsilon, m_old, tau_old, epsilon_old, q, kappa,
         gamma, omega, maxtau, n, p, NA, iop, Hnorm, verbose
