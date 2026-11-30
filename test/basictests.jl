@@ -916,6 +916,64 @@ ExponentialUtilities.exponential!(A::Matrix{ComplexF64}, ::MatrixOnlyExpMethod) 
 struct ComplexF32OnlyExpMethod end
 ExponentialUtilities.exponential!(A::StridedMatrix{ComplexF32}, ::ComplexF32OnlyExpMethod) = copyto!(A, exp(A))
 
+struct CacheBufferExpMethod{M} end
+ExponentialUtilities.exponential!(A::M, ::CacheBufferExpMethod{M}) where {M} = copyto!(A, exp(Matrix(A)))
+
+struct SharedBufferExpMethod{T}
+    mem::Vector{T}
+end
+function ExponentialUtilities.exponential!(A::StridedMatrix, method::SharedBufferExpMethod)
+    @assert pointer(A) == pointer(method.mem)
+    for i in axes(A, 1)
+        A[i, i] += 1
+    end
+    return A
+end
+
+struct CountingExpMethod
+    calls::Base.RefValue{Int}
+end
+function ExponentialUtilities.exponential!(A, method::CountingExpMethod)
+    method.calls[] += 1
+    return exp(A)
+end
+
+@testset "expv! preserves compatible cache storage" begin
+    A = ComplexF64[0 0; 1 0]
+    b = ComplexF64[1, 0]
+    t = 0.125
+    Ks = arnoldi(A, b; m = 2, ishermitian = false)
+    cache = ExpvCache{ComplexF64}(2)
+    Hcopy = ExponentialUtilities.get_cache(cache, 2)
+    expmethod = CacheBufferExpMethod{typeof(Hcopy)}()
+    @test expv!(similar(b), t, Ks; cache, expmethod) ≈ b + t * A * b
+    @test expv(t, A, b; m = 2, ishermitian = false, cache, expmethod) ≈ b + t * A * b
+
+    calls = Ref(0)
+    @test expv(t, Ks; expmethod = CountingExpMethod(calls)) ≈ b + t * A * b
+    @test calls[] == 1
+
+    m = 30
+    Klarge = KrylovSubspace{ComplexF64}(m + 1, m)
+    Klarge.m = m
+    Klarge.beta = 1.0
+    Klarge.V .= Matrix{ComplexF64}(I, m + 1, m + 1)
+    Klarge.H .= 0
+    Klarge.H[2, 1] = 1
+    cache = ExpvCache{ComplexF64}(m)
+    expmethod = SharedBufferExpMethod(cache.mem)
+    w = zeros(ComplexF64, m + 1)
+    expected = copy(w)
+    expected[1] = 1
+    expected[2] = t
+    alloc_shared(w, t, Ks, cache, expmethod) = @allocated expv!(w, t, Ks; cache, expmethod)
+    for _ in 1:3
+        alloc_shared(w, t, Klarge, cache, expmethod)
+    end
+    @test w ≈ expected
+    @test minimum(alloc_shared(w, t, Klarge, cache, expmethod) for _ in 1:5) <= 1024
+end
+
 @testset "expv! with out-of-place exponential methods" begin
     A = ComplexF64[0 0; 1 0]
     b = ComplexF64[1, 0]

@@ -118,9 +118,10 @@ keyword arguments. An alternative algorithm, where an error estimate
 generated on-the-fly is used to terminate the Krylov iteration, can be
 employed by setting the kwarg `mode=:error_estimate`.
 
-    expv(t, Ks; cache) -> exp(tA)b
+    expv(t, Ks; cache, expmethod = ExpMethodHigham2005Base()) -> exp(tA)b
 
-Compute the expv product using a pre-constructed Krylov subspace.
+Compute the expv product using a pre-constructed Krylov subspace. The `expmethod`
+keyword selects the reduced matrix-exponential implementation.
 """
 function expv(t, A, b; mode = :happy_breakdown, kwargs...)
     # Master dispatch function
@@ -159,12 +160,12 @@ function _expv_ee(
     )
 end
 function expv(
-        t::Tt, Ks::KrylovSubspace{T, U}; expmethod = ExpMethodHigham2005(),
+        t::Tt, Ks::KrylovSubspace{T, U}; expmethod = ExpMethodHigham2005Base(),
         kwargs...
     ) where {Tt, T, U}
     n = size(getV(Ks), 1)
     w = Vector{promote_type(Tt, T)}(undef, n)
-    return expv!(w, t, Ks; kwargs...)
+    return expv!(w, t, Ks; expmethod, kwargs...)
 end
 """
     expv!(w,t,Ks[;cache]) -> w
@@ -232,7 +233,7 @@ function expv!(
         if expmethod isa ExpMethodHigham2005Base && eltype(Hcopy) <: BlasFloat
             expH = _exponential!(Hcopy, expmethod, expwork)
         else
-            expH = exponential!(Hcopy isa Matrix ? Hcopy : Matrix(Hcopy), expmethod)
+            expH = exponential!(applicable(exponential!, Hcopy, expmethod) ? Hcopy : Matrix(Hcopy), expmethod)
         end
         # Consume the first column of exp(H) as a contiguous vector. A column
         # view of `Hcopy` (a reshape of the cache buffer) does not elide; copying
