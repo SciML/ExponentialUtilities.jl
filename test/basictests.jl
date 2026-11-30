@@ -858,6 +858,159 @@ end
     end
 end
 
+@testset "Complex-time expv! cache reuse" begin
+    rng = MersenneTwister(314)
+    n, m = 40, 30
+    A = randn(rng, ComplexF64, n, n)
+    b = normalize(randn(rng, ComplexF64, n))
+    for hermitian in (false, true)
+        H = hermitian ? Matrix(Hermitian(A + A')) : A
+        Ks = KrylovSubspace{ComplexF64, hermitian ? Float64 : ComplexF64}(n, m)
+        arnoldi!(Ks, H, b; m, ishermitian = hermitian)
+        for cache in (nothing, ExpvCache{ComplexF64}(2)), t in (0.01im, 0.01 - 0.02im)
+            @test expv!(similar(b), t, Ks; cache) ≈ exp(t * H) * b
+        end
+        if hermitian
+            @test expv!(similar(b), -0.01im, Ks; cache = ExpvCache{Float64}(m)) ≈ exp(-0.01im * H) * b
+        end
+    end
+
+    Ar = real(A)
+    br = real(b)
+    Kr = arnoldi(Ar, br; m, ishermitian = false)
+    for cache in (ExpvCache{Float64}(m), ExpvCache{ComplexF64}(m)), t in (0.01im, 0.01 - 0.02im)
+        @test expv!(similar(b), t, Kr; cache) ≈ exp(t * Ar) * br
+    end
+
+    Ks = arnoldi(A, b; m, ishermitian = false)
+    cache = ExpvCache{ComplexF64}(m)
+    w = similar(b)
+    alloc_expv(w, t, Ks, cache) = @allocated expv!(w, t, Ks; cache)
+    for t in (0.01, -0.01im)
+        for _ in 1:3
+            alloc_expv(w, t, Ks, cache)
+        end
+    end
+    real_alloc = minimum(alloc_expv(w, 0.01, Ks, cache) for _ in 1:5)
+    complex_alloc = minimum(alloc_expv(w, -0.01im, Ks, cache) for _ in 1:5)
+    @test complex_alloc <= real_alloc + 4096
+    @test complex_alloc <= 8192
+
+    cache = ExpvCache{ComplexF64}(m)
+    @test isempty(cache.expcache)
+    expv!(w, -0.01im, Ks; cache)
+    @test length(cache.expcache) == 1
+    workspace = only(cache.expcache)[2]
+    expv!(w, -0.02im, Ks; cache)
+    @test length(cache.expcache) == 1
+    @test only(cache.expcache)[2] === workspace
+    @test_throws ArgumentError expv!(w, -0.01im, Ks; cache = zeros(m, m))
+
+    Kzero = arnoldi(A, zero(b); m, ishermitian = false)
+    @test iszero(expv!(fill!(w, NaN), -0.01im, Kzero; cache))
+end
+
+struct MatrixOnlyExpMethod end
+ExponentialUtilities.exponential!(A::Matrix{ComplexF64}, ::MatrixOnlyExpMethod) = exp(A)
+
+struct ComplexF32OnlyExpMethod end
+ExponentialUtilities.exponential!(A::StridedMatrix{ComplexF32}, ::ComplexF32OnlyExpMethod) = copyto!(A, exp(A))
+
+struct CacheBufferExpMethod{M} end
+ExponentialUtilities.exponential!(A::M, ::CacheBufferExpMethod{M}) where {M} = copyto!(A, exp(Matrix(A)))
+
+struct SharedBufferExpMethod{T}
+    mem::Vector{T}
+end
+function ExponentialUtilities.exponential!(A::StridedMatrix, method::SharedBufferExpMethod)
+    @assert pointer(A) == pointer(method.mem)
+    for i in axes(A, 1)
+        A[i, i] += 1
+    end
+    return A
+end
+
+struct CountingExpMethod
+    calls::Base.RefValue{Int}
+end
+function ExponentialUtilities.exponential!(A, method::CountingExpMethod)
+    method.calls[] += 1
+    return exp(A)
+end
+
+@testset "expv! preserves compatible cache storage" begin
+    A = ComplexF64[0 0; 1 0]
+    b = ComplexF64[1, 0]
+    t = 0.125
+    Ks = arnoldi(A, b; m = 2, ishermitian = false)
+    cache = ExpvCache{ComplexF64}(2)
+    Hcopy = ExponentialUtilities.get_cache(cache, 2)
+    expmethod = CacheBufferExpMethod{typeof(Hcopy)}()
+    @test expv!(similar(b), t, Ks; cache, expmethod) ≈ b + t * A * b
+    @test expv(t, A, b; m = 2, ishermitian = false, cache, expmethod) ≈ b + t * A * b
+
+    calls = Ref(0)
+    @test expv(t, Ks; expmethod = CountingExpMethod(calls)) ≈ b + t * A * b
+    @test calls[] == 1
+
+    m = 30
+    Klarge = KrylovSubspace{ComplexF64}(m + 1, m)
+    Klarge.m = m
+    Klarge.beta = 1.0
+    Klarge.V .= Matrix{ComplexF64}(I, m + 1, m + 1)
+    Klarge.H .= 0
+    Klarge.H[2, 1] = 1
+    cache = ExpvCache{ComplexF64}(m)
+    expmethod = SharedBufferExpMethod(cache.mem)
+    w = zeros(ComplexF64, m + 1)
+    expected = copy(w)
+    expected[1] = 1
+    expected[2] = t
+    alloc_shared(w, t, Ks, cache, expmethod) = @allocated expv!(w, t, Ks; cache, expmethod)
+    for _ in 1:3
+        alloc_shared(w, t, Klarge, cache, expmethod)
+    end
+    @test w ≈ expected
+    @test minimum(alloc_shared(w, t, Klarge, cache, expmethod) for _ in 1:5) <= 1024
+end
+
+@testset "expv! with out-of-place exponential methods" begin
+    A = ComplexF64[0 0; 1 0]
+    b = ComplexF64[1, 0]
+    Ks = arnoldi(A, b; m = 2, ishermitian = false)
+    for expmethod in (ExpMethodNative(), ExpMethodGeneric(), MatrixOnlyExpMethod()),
+            t in (0.1, 0.1 + 0.2im), cache in (nothing, ExpvCache{ComplexF64}(1))
+        @test expv!(similar(b), t, Ks; cache, expmethod) ≈ b + t * A * b
+    end
+
+    A32 = ComplexF32[0 0; 1 0]
+    b32 = ComplexF32[1, 0]
+    Ks32 = arnoldi(A32, b32; m = 2, ishermitian = false)
+    t = 0.125
+    for cache in (nothing, ExpvCache{ComplexF32}(1))
+        expmethod = ComplexF32OnlyExpMethod()
+        @test expv!(similar(b32), t, Ks32; cache, expmethod) ≈ b32 + t * A32 * b32
+        @test expv(t, A32, b32; m = 2, ishermitian = false, cache, expmethod) ≈ b32 + t * A32 * b32
+    end
+
+    A16 = ComplexF16[1 0; 1 1]
+    b16 = ComplexF16[1, 0]
+    Ks16 = arnoldi(A16, b16; m = 2, ishermitian = false)
+    for t in (Float16(0.125), ComplexF16(0.125, 0.25)),
+            cache in (nothing, ExpvCache{ComplexF16}(1))
+        w = zeros(ComplexF32, 2)
+        expected = exp(ComplexF64(t)) * ComplexF64[1, t]
+        @test expv!(w, t, Ks16; cache, expmethod = ExpMethodNative()) ≈ expected atol = 12eps(Float32) rtol = 0
+    end
+
+    Aint = ComplexF64[1 0; 1 1]
+    Ksint = arnoldi(Aint, b; m = 2, ishermitian = false)
+    for t in (1, im), expmethod in (ExpMethodNative(), ExpMethodGeneric())
+        cache = ExpvCache{Complex{Int}}(1)
+        @test expv!(similar(b), t, Ksint; cache, expmethod) ≈ exp(t) * ComplexF64[1, t]
+    end
+end
+
 @testset "kiops at several output times" begin
     A = [-2.0 1.0; 0.5 -1.0]
     b = [1.0, 0.5]

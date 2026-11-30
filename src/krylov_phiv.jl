@@ -118,9 +118,10 @@ keyword arguments. An alternative algorithm, where an error estimate
 generated on-the-fly is used to terminate the Krylov iteration, can be
 employed by setting the kwarg `mode=:error_estimate`.
 
-    expv(t, Ks; cache) -> exp(tA)b
+    expv(t, Ks; cache, expmethod = ExpMethodHigham2005Base()) -> exp(tA)b
 
-Compute the expv product using a pre-constructed Krylov subspace.
+Compute the expv product using a pre-constructed Krylov subspace. The `expmethod`
+keyword selects the reduced matrix-exponential implementation.
 """
 function expv(t, A, b; mode = :happy_breakdown, kwargs...)
     # Master dispatch function
@@ -159,12 +160,12 @@ function _expv_ee(
     )
 end
 function expv(
-        t::Tt, Ks::KrylovSubspace{T, U}; expmethod = ExpMethodHigham2005(),
+        t::Tt, Ks::KrylovSubspace{T, U}; expmethod = ExpMethodHigham2005Base(),
         kwargs...
     ) where {Tt, T, U}
     n = size(getV(Ks), 1)
     w = Vector{promote_type(Tt, T)}(undef, n)
-    return expv!(w, t, Ks; kwargs...)
+    return expv!(w, t, Ks; expmethod, kwargs...)
 end
 """
     expv!(w,t,Ks[;cache]) -> w
@@ -229,19 +230,23 @@ function expv!(
         return lmul!(beta, mul!(w, Vm, expHe)) # exp(A) ≈ norm(b) * V * exp(H)e
     else
         lmul!(t, Hcopy)
-        _exponential!(Hcopy, expmethod, expwork)
+        if expmethod isa ExpMethodHigham2005Base && eltype(Hcopy) <: BlasFloat
+            expH = _exponential!(Hcopy, expmethod, expwork)
+        else
+            expH = exponential!(applicable(exponential!, Hcopy, expmethod) ? Hcopy : Matrix(Hcopy), expmethod)
+        end
         # Consume the first column of exp(H) as a contiguous vector. A column
         # view of `Hcopy` (a reshape of the cache buffer) does not elide; copying
         # into the cache's `expcol` keeps the mul! input allocation-free.
-        if cache isa ExpvCache
+        if cache isa ExpvCache && expH === Hcopy
             expcol = cache.expcol
             length(expcol) < m && resize!(expcol, m)
             @inbounds for i in 1:m
-                expcol[i] = Hcopy[i, 1]
+                expcol[i] = expH[i, 1]
             end
             return lmul!(beta, mul!(w, Vm, @view(expcol[1:m])))
         else
-            return lmul!(beta, mul!(w, Vm, @view(Hcopy[:, 1])))
+            return lmul!(beta, mul!(w, Vm, @view(expH[:, 1])))
         end
     end
 end
@@ -256,9 +261,9 @@ function expv!(
     m, beta, V, H = Ks.m, Ks.beta, getV(Ks), getH(Ks)
     @assert length(w) == size(V, 1) "Dimension mismatch"
     if isnothing(cache)
-        cache = Matrix{U}(undef, m, m)
+        Hcopy = Matrix{U}(undef, m, m)
     elseif isa(cache, ExpvCache)
-        cache = get_cache(cache, m)
+        Hcopy = get_cache(cache, m)
     else
         throw(ArgumentError("Cache must be an ExpvCache"))
     end
@@ -266,13 +271,24 @@ function expv!(
         w .= false
         return w
     end
-    copyto!(cache, @view(H[1:m, :]))
-    if U <: BlasFloat && ishermitian(cache)
+    copyto!(Hcopy, @view(H[1:m, :]))
+    if U <: BlasFloat && ishermitian(Hcopy)
         # Optimize the case for symtridiagonal H
-        F = eigen!(U <: Real ? SymTridiagonal(real(cache)) : Hermitian(cache))
+        F = eigen!(U <: Real ? SymTridiagonal(real(Hcopy)) : Hermitian(Hcopy))
         expHe = F.vectors * (exp.(t * F.values) .* conj.(@view(F.vectors[1, :])))
+    elseif cache isa ExpvCache && expmethod isa ExpMethodHigham2005Base &&
+            eltype(Hcopy) <: BlasFloat && promote_type(typeof(t), eltype(Hcopy)) === eltype(Hcopy)
+        expwork = get_expcache!(cache, Hcopy, expmethod)
+        lmul!(t, Hcopy)
+        expH = _exponential!(Hcopy, expmethod, expwork)
+        expcol = cache.expcol
+        length(expcol) < m && resize!(expcol, m)
+        @inbounds for i in 1:m
+            expcol[i] = expH[i, 1]
+        end
+        expHe = @view(expcol[1:m])
     else
-        expH = exponential!(t * cache, expmethod)
+        expH = exponential!(t * Hcopy, expmethod)
         expHe = @view(expH[:, 1])
     end
     # `ArrayInterfaceCore.restructure` will convert the `expHe` to the target matrix type that can interact with `V`.
