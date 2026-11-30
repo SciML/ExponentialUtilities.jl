@@ -145,7 +145,8 @@ operator-norm scale, which additionally seeds the initial `tau`.
 
 When encountering a happy breakdown in the Krylov subspace construction, the
 time step is set to the remainder of the time interval since time stepping is
-no longer necessary.
+no longer necessary. At `tol = 0`, a supplied step size is retained when a
+nonzero Krylov vector leads to an exact breakdown.
 
 Set `verbose=true` to print out the internal steps (for debugging). For the
 other keyword arguments, consult `arnoldi` and `phiv`, which are used
@@ -289,6 +290,7 @@ function phiv_timestep!(
     issorted(ts) || sort!(ts)
     tend = ts[end]
     seed_tau = iszero(tau)
+    supplied_tau_at_zero_tol = !seed_tau && iszero(tol)
     p = _ncoeffs(B) - 1
     @assert length(ts) == _nsnapshots(U) "Dimension mismatch"
     @assert n == size(A, 1) == size(A, 2) == size(B, 1) "Dimension mismatch"
@@ -357,7 +359,9 @@ function phiv_timestep!(
             verbose && println("Absolute tolerance (Arnoldi estimate): $abstol")
         end
         if breakdown
-            tau = tend - t
+            if !supplied_tau_at_zero_tol || iszero(Ks.beta)
+                tau = tend - t
+            end
         elseif seed_tau
             # A zero tolerance would seed a zero step and time would never advance.
             tol > 0 || throw(ArgumentError(lazy"tol must be positive when it sets or adapts the step size, got $tol"))
