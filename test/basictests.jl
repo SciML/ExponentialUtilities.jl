@@ -810,6 +810,20 @@ end
     @test expv_timestep(tiny, MatvecBudget(A, 20), b; m = 1, tol = 0.0, tau = tiny, adaptive = true) == b
 end
 
+@testset "Adaptive time stepping accepts an overflowing tolerance scale" begin
+    A = [1.0e308 0.0; 1.0e308 0.0]
+    b = [1.0, 0.0]
+    t = 1.0e-308
+    s = t * A[1, 1]
+    expected = [exp(s), expm1(s)]
+    for kw in (NamedTuple(), (; opnorm = 1.0e308, tol = 2.0))
+        # Allow a few rounding operations in the projected exponential and correction.
+        @test expv_timestep(
+            t, MatvecBudget(A, 20), b; m = 1, tau = t, adaptive = true, correct = true, kw...
+        ) ≈ expected rtol = 8 * eps(Float64)
+    end
+end
+
 @testset "PhivCache reuse (issue: cache reallocated every call)" begin
     Random.seed!(0)
     n, m, k = 40, 10, 3
