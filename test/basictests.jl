@@ -796,8 +796,8 @@ end
     A = [0.0 0.25; 0.25 0.0]
     b = [1.0, 0.0]
     tiny = nextfloat(0.0)
-    step_error = ArgumentError("step size must be finite, positive, and advance time, got tau = 0.0 at t = 0.0")
-    scale_error = ArgumentError("scaled tolerance must be finite and positive when adapting the step size, got 0.0")
+    step_error = ArgumentError("step size must be positive and advance time, got tau = 0.0 at t = 0.0")
+    scale_error = ArgumentError("scaled tolerance must be nonzero when adapting the step size, got 0.0")
 
     @test_throws step_error expv_timestep(1.0, MatvecBudget(A, 20), b; m = 1, tol = tiny)
     @test_throws scale_error expv_timestep(
