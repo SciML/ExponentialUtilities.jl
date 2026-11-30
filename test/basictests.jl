@@ -838,6 +838,30 @@ end
     end
 end
 
+@testset "Zero tolerance rejects a falsely zero projected error" begin
+    r = 1.0e-100
+    t = inv(r)
+    b = [1.0e-250, 0.0]
+    B = hcat(zeros(2), b)
+    err = ArgumentError("tol must be positive when it sets or adapts the step size, got 0.0")
+    for (A, ishermitian) in (([0.0 2r; r 0.0], false), ([0.0 r; r 0.0], true)), adaptive in (false, true)
+        # The intermediate norm-residual product vanishes before time scaling restores a nonzero error.
+        kw = (; m = 1, tau = t, tol = 0.0, adaptive, correct = true, ishermitian)
+        @test_throws err expv_timestep(t, MatvecBudget(A, 20), b; kw...)
+        @test_throws err phiv_timestep!(fill(NaN, 2, 1), [t], MatvecBudget(A, 20), B; kw...)
+    end
+end
+
+@testset "Zero tolerance accepts a correction that rounds away" begin
+    r = 1.0e-300
+    t = 2.0^994
+    A = MatvecBudget(reshape([r], 1, 1), 20)
+    U = fill(NaN, 1, 1)
+    B = hcat(1.0, -r / 2)
+    expected = 1 + expm1(r * t) / 2
+    @test only(phiv_timestep!(U, [t], A, B; tau = t / 2, tol = 0.0, adaptive = true)) ≈ expected rtol = 4 * eps(Float64)
+end
+
 @testset "PhivCache reuse (issue: cache reallocated every call)" begin
     Random.seed!(0)
     n, m, k = 40, 10, 3
