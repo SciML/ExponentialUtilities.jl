@@ -243,7 +243,7 @@ version = "2.11.0+0"
 deps = ["Adapt", "ArrayInterface", "GPUArraysCore", "GenericSchur", "LinearAlgebra", "LinearSolve", "PrecompileTools", "Printf", "PureGebal", "SciMLPublic", "SparseArrays"]
 path = "/home/runner/_work/ExponentialUtilities.jl/ExponentialUtilities.jl"
 uuid = "d4d017d3-3776-5f7e-afef-a10c40355c18"
-version = "1.38.1"
+version = "1.38.2"
 weakdeps = ["StaticArrays"]
 
     [deps.ExponentialUtilities.extensions]
