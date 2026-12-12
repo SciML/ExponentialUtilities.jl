@@ -476,9 +476,9 @@ The `out` matrices double as the recovery buffers.
 
 # Returns
 
-The mutated `out`. On numerical failure the entries are filled with `NaN`,
-`cache.info[]` is set to a nonzero return code, and no error is thrown; on
-success `cache.info[] == 0`.
+The mutated `out`. If the Padé solve reports failure or returns nonfinite entries,
+the outputs are filled with `NaN` and `cache.info[]` is set to a nonzero code.
+Overflow during recovery can produce nonfinite outputs with `cache.info[] == 0`.
 """
 function _phi_almohy!(
         out::AbstractVector{<:AbstractMatrix}, A::AbstractMatrix, p::Integer,

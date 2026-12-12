@@ -274,18 +274,18 @@ end
 
 Initialize an Arnoldi or Lanczos iteration for an augmented system: fill
 `b_aug` with the scaled powers `t^i / i! * mu`, zero `H`, and store the
-normalized concatenation of column `l` of `b` with `b_aug` in the first column
-of `V`. `Ks.beta` is set to the norm of that concatenated vector.
+normalized concatenation of the physical starting vector and `b_aug` in the
+first column of `V`. `Ks.beta` is set to the norm of that concatenated vector.
 
 # Arguments
 
   - `Ks`: Krylov storage whose `beta` field is set.
   - `V`: basis storage; its first column is overwritten.
   - `H`: recurrence-coefficient storage, filled with zeros.
-  - `b`: matrix whose column `l` is the physical starting vector.
+  - `b`: physical starting vector, supplied as a vector or single-column matrix.
   - `b_aug`: augmented-part storage, overwritten in place.
   - `t`, `mu`: time and scale defining the augmented entries.
-  - `l`: index of the column of `b` to use.
+  - `l`: column index, which must be `1`.
 """
 function firststep!(Ks::KrylovSubspace, V, H, b, b_aug, t, mu, l)
     return @inbounds begin
