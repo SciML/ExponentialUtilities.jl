@@ -725,6 +725,163 @@ end
     @test Q[:, 2] ≈ (t * A) \ (exp(t * A) - I) * ones(n)
 end
 
+mutable struct MatvecBudget <: AbstractMatrix{Float64}
+    data::Matrix{Float64}
+    remaining::Int
+end
+
+Base.size(A::MatvecBudget) = size(A.data)
+Base.getindex(A::MatvecBudget, i::Int, j::Int) = A.data[i, j]
+function LinearAlgebra.mul!(y::AbstractVector, A::MatvecBudget, x::AbstractVector)
+    A.remaining > 0 || error("matrix-vector call budget exhausted")
+    A.remaining -= 1
+    return mul!(y, A.data, x)
+end
+
+@testset "Time steppers reject a tol that sets a zero step" begin
+    Random.seed!(1)
+    A = -2I + 0.3 * randn(6, 6)
+    b = randn(6)
+    err(tol) = ArgumentError("tol must be positive when it sets or adapts the step size, got $tol")
+    for kw in (
+            NamedTuple(), (; opnorm = opnorm(A, Inf)),
+            (; adaptive = true), (; tau = 0.1, adaptive = true),
+        )
+        @test_throws err(0.0) expv_timestep(1.0, MatvecBudget(A, 20), b; tol = 0.0, kw...)
+    end
+    @test_throws err(-1.0e-8) phiv_timestep(1.0, MatvecBudget(A, 20), hcat(b, b); tol = -1.0e-8)
+    @test_throws err(NaN) expv_timestep(1.0, MatvecBudget(A, 20), b; tol = NaN)
+    @test expv_timestep(1.0, A, b; tol = 0.0, tau = 0.1) ≈ exp(A) * b
+end
+
+@testset "Time steppers accept zero tolerance for exact steps" begin
+    A = [-2.0 0.0; 0.0 -1.0]
+    b = [1.0, 2.0]
+    B = hcat(b, -A * b)
+    for adaptive in (false, true), kw in (NamedTuple(), (; opnorm = opnorm(A, Inf)))
+        @test begin
+            U = fill(NaN, 2, 2)
+            phiv_timestep!(U, [0.25, 1.0], A, B; tol = 0.0, adaptive, kw...)
+            U == hcat(b, b)
+        end
+    end
+    @test only(
+        expv_timestep(1.0, reshape([-2.0], 1, 1), [1.0]; tol = 0.0, tau = 0.25, adaptive = true)
+    ) ≈ exp(-2.0) rtol = eps(Float64)
+end
+
+@testset "Time steppers accept exact Krylov breakdown at zero tolerance" begin
+    b = [1.0, 0.0]
+    B = hcat(b, b)
+    ts = [0.25, 1.0]
+    # These systems reduce to u′ = -2u + 1 in the first coordinate.
+    expected_phi = hcat([(1 + exp(-2t)) / 2 * b for t in ts]...)
+    for (method, A) in (("Arnoldi", [-2.0 1.0; 0.0 -1.0]), ("Lanczos", [-2.0 0.0; 0.0 -1.0]))
+        @testset "$method" begin
+            expected_exp = exp(A) * b
+            for kw in (NamedTuple(), (; tau = 0.25, adaptive = true))
+                @test expv_timestep(1.0, A, b; tol = 0.0, kw...) ≈ expected_exp rtol = 8 * eps(Float64)
+                @test begin
+                    U = fill(NaN, 2, 2)
+                    # The correction uses the residual vector from the last iteration.
+                    phiv_timestep!(U, ts, A, B; tol = 0.0, correct = true, kw...)
+                    isapprox(U, expected_phi; rtol = 8 * eps(Float64))
+                end
+            end
+        end
+    end
+end
+
+@testset "Time steppers require a step that advances time" begin
+    A = [0.0 0.25; 0.25 0.0]
+    b = [1.0, 0.0]
+    tiny = nextfloat(0.0)
+    step_error = ArgumentError("step size must be positive and advance time, got tau = 0.0 at t = 0.0")
+    scale_error = ArgumentError("scaled tolerance must be nonzero when adapting the step size, got 0.0")
+
+    @test_throws step_error expv_timestep(1.0, MatvecBudget(A, 20), b; m = 1, tol = tiny)
+    @test_throws scale_error expv_timestep(
+        1.0, MatvecBudget(A, 20), b; m = 1, tol = tiny, tau = 0.25, adaptive = true
+    )
+    A_large = [0.0 2.5e149; 2.5e149 0.0]
+    @test_throws step_error expv_timestep(1.0e-150, MatvecBudget(A_large, 20), [1.0e160, 0.0]; m = 1)
+
+    # The residual norm is 0.25, but its product with the step rounds to zero.
+    @test expv_timestep(tiny, MatvecBudget(A, 20), b; m = 1, tol = 0.0, tau = tiny, adaptive = true) == b
+end
+
+@testset "Adaptive time stepping accepts an overflowing tolerance scale" begin
+    A = [1.0e308 0.0; 1.0e308 0.0]
+    b = [1.0, 0.0]
+    t = 1.0e-308
+    s = t * A[1, 1]
+    expected = [exp(s), expm1(s)]
+    for kw in (NamedTuple(), (; opnorm = 1.0e308, tol = 2.0))
+        # Allow a few rounding operations in the projected exponential and correction.
+        @test expv_timestep(
+            t, MatvecBudget(A, 20), b; m = 1, tau = t, adaptive = true, correct = true, kw...
+        ) ≈ expected rtol = 8 * eps(Float64)
+    end
+end
+
+@testset "Exact breakdown retains supplied steps at zero tolerance" begin
+    A = reshape([1000.0], 1, 1)
+    b = [2.0^-996]
+    expected = setprecision(BigFloat, 256) do
+        Float64(exp(big(1000)) * big(2)^(-996))
+    end
+    for adaptive in (false, true)
+        # Two Float64 projections at exp(500) accumulate about 2.4e-14 relative rounding error.
+        @test only(
+            expv_timestep(1.0, MatvecBudget(A, 20), b; tau = 0.5, tol = 0.0, adaptive)
+        ) ≈ expected rtol = 256 * eps(Float64)
+    end
+end
+
+@testset "Zero tolerance rejects a falsely zero projected error" begin
+    r = 1.0e-100
+    t = inv(r)
+    b = [1.0e-250, 0.0]
+    B = hcat(zeros(2), b)
+    err = ArgumentError("tol must be positive when it sets or adapts the step size, got 0.0")
+    for (A, ishermitian) in (([0.0 2r; r 0.0], false), ([0.0 r; r 0.0], true)), adaptive in (false, true)
+        # The intermediate norm-residual product vanishes before time scaling restores a nonzero error.
+        kw = (; m = 1, tau = t, tol = 0.0, adaptive, correct = true, ishermitian)
+        @test_throws err expv_timestep(t, MatvecBudget(A, 20), b; kw...)
+        @test_throws err phiv_timestep!(fill(NaN, 2, 1), [t], MatvecBudget(A, 20), B; kw...)
+    end
+end
+
+@testset "Zero tolerance accepts a correction that rounds away" begin
+    r = 1.0e-300
+    t = 2.0^994
+    A = MatvecBudget(reshape([r], 1, 1), 20)
+    U = fill(NaN, 1, 1)
+    B = hcat(1.0, -r / 2)
+    expected = 1 + expm1(r * t) / 2
+    @test only(phiv_timestep!(U, [t], A, B; tau = t / 2, tol = 0.0, adaptive = true)) ≈ expected rtol = 4 * eps(Float64)
+end
+
+@testset "Zero tolerance checks corrections at the timestep output scale" begin
+    beta = 2.0^-830
+    B = hcat(zeros(2), [beta, 0.0])
+    A = [1.7e52 0.0; 1.0e-80 0.0]
+    t = 1.0e-50
+    @test begin
+        result = phiv_timestep(t, MatvecBudget(A, 20), B; m = 1, tau = t, tol = 0.0, correct = true)
+        # Allow a few ulps around the measured finite merge-base result.
+        isapprox(result[1], 5.5554162019527474e-229; rtol = 4 * eps(Float64)) && iszero(result[2])
+    end
+
+    A = [0.0 0.0; 1.0e-100 0.0]
+    t = 1.0e20
+    err = ArgumentError("tol must be positive when it sets or adapts the step size, got 0.0")
+    # The analytic second component beta * A[2, 1] * t^2 / 2 is representable.
+    @test_throws err phiv_timestep(
+        t, MatvecBudget(A, 20), B; m = 1, tau = t, tol = 0.0, correct = true, adaptive = true
+    )
+end
+
 @testset "PhivCache reuse (issue: cache reallocated every call)" begin
     Random.seed!(0)
     n, m, k = 40, 10, 3

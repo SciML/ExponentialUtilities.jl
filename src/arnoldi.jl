@@ -163,8 +163,8 @@ The default value of 0 indicates full Arnoldi. For symmetric/Hermitian `A`,
 
 Refer to `KrylovSubspace` for more information regarding the output.
 
-Happy-breakdown occurs whenever `norm(v_j) < tol * opnorm`, in this case,
-the dimension of `Ks` is smaller than `m`.
+Happy breakdown occurs when the residual norm is zero or strictly less than
+`tol`. The iteration stops at the current Krylov dimension.
 
 [^1]: Koskela, A. (2015). Approximating the matrix exponential of an
     advection-diffusion operator using the incomplete orthogonalization method. In
@@ -313,6 +313,7 @@ function arnoldi_step!(
         axpy!(-α, @view(V[:, i]), y)
     end
     β = H[j + 1, j] = norm(y)
+    iszero(β) && return β
     @. y /= β
     return β
 end
@@ -377,7 +378,7 @@ function arnoldi!(
     iszero(iop) && (iop = m)
     for j in init:m
         beta = arnoldi_step!(j, iop, A, V, H, n, p)
-        if beta < tol # happy-breakdown
+        if iszero(beta) || beta < tol # happy-breakdown
             Ks.m = j
             Ks.wasbreakdown = true
             break
@@ -408,6 +409,7 @@ function lanczos_step!(
     axpy!(-α, x, y)
     j > 1 && axpy!(-v[j - 1], @view(V[:, j - 1]), y)
     β = v[j] = norm(y)
+    iszero(β) && return β
     @. y /= β
     return β
 end
@@ -488,7 +490,8 @@ function lanczos!(
         v = realview(B, @diagview(H, -1))
     end
     for j in 1:m
-        if tol > lanczos_step!(j, A, V, u, v, n, p)
+        beta = lanczos_step!(j, A, V, u, v, n, p)
+        if iszero(beta) || tol > beta
             # happy-breakdown
             Ks.m = j
             Ks.wasbreakdown = true
