@@ -725,6 +725,48 @@ end
     @test Q[:, 2] ≈ (t * A) \ (exp(t * A) - I) * ones(n)
 end
 
+@testset "Time steppers reject a tol that sets a zero step" begin
+    # Errors once it has done `budget` products, so a stepper stuck at a zero step
+    # fails the test instead of hanging it.
+    struct MatvecBudget{T, M <: AbstractMatrix{T}} <: AbstractMatrix{T}
+        A::M
+        calls::Base.RefValue{Int}
+        budget::Int
+    end
+    Base.size(A::MatvecBudget) = size(A.A)
+    Base.getindex(A::MatvecBudget, I...) = getindex(A.A, I...)
+    LinearAlgebra.ishermitian(A::MatvecBudget) = ishermitian(A.A)
+    function LinearAlgebra.mul!(y, A::MatvecBudget, x)
+        (A.calls[] += 1) > A.budget && error("matrix-vector budget exhausted")
+        return mul!(y, A.A, x)
+    end
+    budgeted(A) = MatvecBudget(A, Ref(0), 1000)
+
+    Random.seed!(1)
+    A = -2I + 0.3 * randn(6, 6)
+    b = randn(6)
+    err(tol) = ArgumentError("tol must be positive when it sets or adapts the step size, got $tol")
+    for kw in (
+            NamedTuple(), (; opnorm = opnorm(A, Inf)),
+            (; adaptive = true), (; tau = 0.1, adaptive = true),
+        )
+        @test_throws err(0.0) expv_timestep(1.0, budgeted(A), b; tol = 0.0, kw...)
+    end
+    @test_throws err(-1.0e-8) phiv_timestep(1.0, budgeted(A), hcat(b, b); tol = -1.0e-8)
+    @test_throws err(NaN) expv_timestep(1.0, budgeted(A), b; tol = NaN)
+    @test expv_timestep(1.0, A, b; tol = 0.0, tau = 0.1) ≈ exp(A) * b
+
+    # Steps that are exact without `tol` still run with `tol = 0`. At an equilibrium the
+    # first Krylov vector is zero, and a 1x1 Krylov step has a zero error estimate.
+    D = [-2.0 0.0; 0.0 -1.0]
+    c = [1.0, 2.0]
+    for kw in (NamedTuple(), (; opnorm = opnorm(D, Inf)), (; adaptive = true))
+        @test phiv_timestep([0.25, 1.0], D, hcat(c, -D * c); tol = 0.0, kw...) == hcat(c, c)
+    end
+    @test expv_timestep(1.0, fill(-2.0, 1, 1), [1.0]; tol = 0.0, tau = 0.25, adaptive = true) ≈
+        [exp(-2.0)] rtol = 4 * eps()
+end
+
 @testset "PhivCache reuse (issue: cache reallocated every call)" begin
     Random.seed!(0)
     n, m, k = 40, 10, 3
