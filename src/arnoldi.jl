@@ -166,8 +166,9 @@ The default value of 0 indicates full Arnoldi. For symmetric/Hermitian `A`,
 
 Refer to `KrylovSubspace` for more information regarding the output.
 
-Happy-breakdown occurs whenever `norm(v_j) < tol` (or is exactly zero); in
-this case, the dimension of `Ks` is smaller than `m`.
+Happy-breakdown occurs whenever the unnormalized residual norm `β` satisfies
+`β < tol` or `iszero(β)`; in this case, `Ks.wasbreakdown` is `true` and the
+resulting dimension `Ks.m` may be smaller than `m`.
 
 [^1]: Koskela, A. (2015). Approximating the matrix exponential of an
     advection-diffusion operator using the incomplete orthogonalization method. In
@@ -316,15 +317,29 @@ function arnoldi_step!(
         α = H[i, j] = coeff(U, dot(@view(V[:, i]), y))
         axpy!(-α, @view(V[:, i]), y)
     end
-
-    if reorth
-        @inbounds for i in max(1, j - iop + 1):j
-            α = coeff(U, dot(@view(V[:, i]), y))
-            H[i, j] += α
-            axpy!(-α, @view(V[:, i]), y)
+    β = norm(y)
+    if reorth && !iszero(β)
+        η = oftype(β, 0.7071067811865476)
+        collapsed = true
+        for _ in 1:4
+            β_prev = β
+            @inbounds for i in max(1, j - iop + 1):j
+                α = coeff(U, dot(@view(V[:, i]), y))
+                H[i, j] += α
+                axpy!(-α, @view(V[:, i]), y)
+            end
+            β = norm(y)
+            if iszero(β) || β >= η * β_prev
+                collapsed = false
+                break
+            end
+        end
+        if collapsed
+            fill!(y, zero(T))
+            β = zero(β)
         end
     end
-    β = H[j + 1, j] = norm(y)
+    H[j + 1, j] = β
     iszero(β) && return β
     @. y /= β
     return β
@@ -353,10 +368,11 @@ Populate an existing [`KrylovSubspace`](@ref) without allocating its basis.
   - `iop`: incomplete-orthogonalization length; `0` performs full Arnoldi.
   - `init`, `t`, `mu`, `l`: advanced controls for continuing or augmented
     Krylov constructions.
-  - `reorth`: perform an additional modified Gram-Schmidt reorthogonalization
-    pass over the active `iop` window (or full reorthogonalization when
-    dispatching to [`lanczos!`](@ref)) before normalization; defaults to
-    `false`.
+  - `reorth`: perform adaptive DGKS reorthogonalization over the active `iop`
+    window (or full reorthogonalization when dispatching to [`lanczos!`](@ref))
+    before normalization, repeating passes when the residual norm drops
+    significantly and treating subspace collapse as happy breakdown; defaults
+    to `false`.
 
 # Returns
 
@@ -431,16 +447,31 @@ function lanczos_step!(
     α = u[j] = coeff(U, dot(x, y))
     axpy!(-α, x, y)
     j > 1 && axpy!(-v[j - 1], @view(V[:, j - 1]), y)
-    if reorth
-        @inbounds for _ in 1:2, i in 1:j
-            c = dot(@view(V[:, i]), y)
-            if i == j
-                u[j] += coeff(U, c)
+    β = norm(y)
+    if reorth && !iszero(β)
+        η = oftype(β, 0.7071067811865476)
+        collapsed = true
+        for _ in 1:4
+            β_prev = β
+            @inbounds for i in 1:j
+                c = dot(@view(V[:, i]), y)
+                if i == j
+                    u[j] += coeff(U, c)
+                end
+                axpy!(-c, @view(V[:, i]), y)
             end
-            axpy!(-c, @view(V[:, i]), y)
+            β = norm(y)
+            if iszero(β) || β >= η * β_prev
+                collapsed = false
+                break
+            end
+        end
+        if collapsed
+            fill!(y, zero(T))
+            β = zero(β)
         end
     end
-    β = v[j] = norm(y)
+    v[j] = β
     iszero(β) && return β
     @. y /= β
     return β
@@ -479,8 +510,10 @@ a Hermitian operator.
 # Keywords
 
 `tol`, `m`, `opnorm`, `init`, `t`, `mu`, and `l` have the same role as for
-[`arnoldi!`](@ref). Set `reorth = true` to perform full reorthogonalization
-against all previous basis vectors before normalization (defaults to `false`).
+[`arnoldi!`](@ref). Set `reorth = true` to perform adaptive DGKS full reorthogonalization against
+all previous basis vectors before normalization, repeating passes when the
+residual norm drops significantly and treating subspace collapse as happy
+breakdown (defaults to `false`).
 Call this only when `A` is Hermitian for the scalar product implemented by
 `mul!`. `reorth = true` is not supported for non-Hermitian augmented operator
 tuples.
@@ -510,7 +543,7 @@ function lanczos!(
     ) where {T1 <: Number, U <: Number, B, AT}
     reorth && AT <: Tuple && throw(
         ArgumentError(
-            "Lanczos reorthogonalization is not supported for augmented operators; pass `ishermitian = false`"
+            "Lanczos reorthogonalization is not supported for augmented operators; call `arnoldi!` with `ishermitian = false`"
         )
     )
     Ks.wasbreakdown = false

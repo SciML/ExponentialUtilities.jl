@@ -884,6 +884,33 @@ end
         K_aug_bad, (A_aug, B_aug), ([1.0, 0.0], zeros(1));
         m = 2, l = 1, mu = 1.0, t = 0.0, reorth = true
     )
+
+    # Clustered Float32 spectrum requiring adaptive (>2) reorthogonalization passes
+    A_f32_clust = Diagonal(Float32[1.0f8; 16.0f0 .+ mod.(1:127, 2) .* eps(16.0f0)])
+    b_f32_clust = randn(Xoshiro(2), Float32, 128)
+    for isherm in (true, false)
+        K_f32 = arnoldi(A_f32_clust, b_f32_clust; ishermitian = isherm, reorth = true)
+        V_f32 = getV(K_f32)
+        X_f32 = V_f32[:, 1:K_f32.m]
+        @test norm(X_f32' * X_f32 - I) < 100eps(Float32)
+        @test norm(A_f32_clust * X_f32 - V_f32 * getH(K_f32)) / norm(A_f32_clust) <
+            100eps(Float32)
+    end
+
+    # Extreme-condition spectrum (1e20) with tol = 0: depending on BLAS FMA/reduction
+    # rounding this either completes m = 15 or breaks down early, and must stay
+    # finite, orthonormal, and satisfy the recurrence in both cases.
+    A_ext = Diagonal([1.0e20; 1.0:39.0])
+    b_ext = ones(40)
+    for isherm in (true, false)
+        K_ext = arnoldi(A_ext, b_ext; m = 15, tol = 0, ishermitian = isherm, reorth = true)
+        V_ext = getV(K_ext)
+        X_ext = V_ext[:, 1:K_ext.m]
+        @test all(isfinite, V_ext)
+        @test all(isfinite, getH(K_ext))
+        @test norm(X_ext' * X_ext - I) < 100eps(Float64)
+        @test norm(A_ext * X_ext - V_ext * getH(K_ext)) / norm(A_ext) < 100eps(Float64)
+    end
 end
 
 @testset "PhivCache reuse (issue: cache reallocated every call)" begin
