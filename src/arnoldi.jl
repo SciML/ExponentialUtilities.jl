@@ -135,7 +135,10 @@ Perform Arnoldi iterations to obtain the Krylov subspace ``K_m(A, b)``.
   - `ishermitian`: select Lanczos for a Hermitian operator; defaults to
     `LinearAlgebra.ishermitian(A)`.
   - Additional keywords are forwarded to [`arnoldi!`](@ref), including `tol`,
-    `iop`, `opnorm`, and `reorth`.
+    `iop`, `opnorm`, and `reorth`. (`reorth` is also forwarded by
+    [`expv`](@ref) in `:happy_breakdown` mode and [`phiv`](@ref), but not
+    by `:error_estimate`, [`expv_timestep`](@ref)/[`phiv_timestep`](@ref),
+    or [`kiops`](@ref).)
 
 # Returns
 
@@ -163,8 +166,8 @@ The default value of 0 indicates full Arnoldi. For symmetric/Hermitian `A`,
 
 Refer to `KrylovSubspace` for more information regarding the output.
 
-Happy-breakdown occurs whenever `norm(v_j) < tol * opnorm`, in this case,
-the dimension of `Ks` is smaller than `m`.
+Happy-breakdown occurs whenever `norm(v_j) < tol` (or is exactly zero); in
+this case, the dimension of `Ks` is smaller than `m`.
 
 [^1]: Koskela, A. (2015). Approximating the matrix exponential of an
     advection-diffusion operator using the incomplete orthogonalization method. In
@@ -292,9 +295,9 @@ end
 # Arnoldi
 ##############################
 """
-    arnoldi_step!(j, iop, n, A, V, H)
+    arnoldi_step!(j, iop, A, V, H, n = -1, p = -1; reorth = false)
 
-Take the `j` 'th step of the Lanczos iteration.
+Take the `j`'th step of the Arnoldi iteration.
 """
 function arnoldi_step!(
         j::Integer, iop::Integer, A::AT,
@@ -344,7 +347,9 @@ Populate an existing [`KrylovSubspace`](@ref) without allocating its basis.
   - `tol`: happy-breakdown threshold, default `1e-7`.
   - `m`: requested Krylov dimension, bounded by `Ks.maxiter` unless the cache
     is resized.
-  - `ishermitian`: select [`lanczos!`](@ref) for Hermitian operators.
+  - `ishermitian`: select [`lanczos!`](@ref) for Hermitian operators; defaults to
+    `false` for augmented operator tuples and `LinearAlgebra.ishermitian(A)`
+    otherwise.
   - `iop`: incomplete-orthogonalization length; `0` performs full Arnoldi.
   - `init`, `t`, `mu`, `l`: advanced controls for continuing or augmented
     Krylov constructions.
@@ -369,7 +374,7 @@ arnoldi!(Ks, A, b; m = 2)
 function arnoldi!(
         Ks::KrylovSubspace{T1, U}, A::AT, b;
         tol::Real = 1.0e-7, m::Int = min(Ks.maxiter, size(A, 1)),
-        ishermitian::Bool = LinearAlgebra.ishermitian(A isa Tuple ? first(A) : A),
+        ishermitian::Bool = !(A isa Tuple) && LinearAlgebra.ishermitian(A),
         opnorm = nothing, iop::Int = 0,
         init::Int = 0, t::Number = NaN, mu::Number = NaN,
         l::Int = -1,
@@ -409,7 +414,7 @@ end
 ##############################
 
 """
-    lanczos_step!(j, m, n, A, V, H)
+    lanczos_step!(j, A, V, u, v, n = -1, p = -1; reorth = false)
 
 Take the `j`'th step of the Lanczos iteration.
 """
@@ -427,7 +432,7 @@ function lanczos_step!(
     axpy!(-α, x, y)
     j > 1 && axpy!(-v[j - 1], @view(V[:, j - 1]), y)
     if reorth
-        @inbounds for i in 1:j
+        @inbounds for _ in 1:2, i in 1:j
             c = dot(@view(V[:, i]), y)
             if i == j
                 u[j] += coeff(U, c)
@@ -477,7 +482,8 @@ a Hermitian operator.
 [`arnoldi!`](@ref). Set `reorth = true` to perform full reorthogonalization
 against all previous basis vectors before normalization (defaults to `false`).
 Call this only when `A` is Hermitian for the scalar product implemented by
-`mul!`.
+`mul!`. `reorth = true` is not supported for non-Hermitian augmented operator
+tuples.
 
 # Returns
 
@@ -502,6 +508,11 @@ function lanczos!(
         l::Int = -1,
         reorth::Bool = false
     ) where {T1 <: Number, U <: Number, B, AT}
+    reorth && AT <: Tuple && throw(
+        ArgumentError(
+            "Lanczos reorthogonalization is not supported for augmented operators; pass `ishermitian = false`"
+        )
+    )
     Ks.wasbreakdown = false
 
     m > Ks.maxiter ? resize!(Ks, m) : Ks.m = m # might change if happy-breakdown occurs

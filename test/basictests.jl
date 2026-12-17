@@ -837,6 +837,53 @@ end
         100eps(Float64) * opnorm(An, 2) * sqrt(5)
     @test phiv(0.1, An, bn, 2; m = 5, reorth = true) ≈
         phiv(0.1, An, bn, 2; m = 5, reorth = false)
+
+    # Two-pass Lanczos reorthogonalization on clustered/ill-conditioned Float32 and ComplexF32 spectra
+    A_clust = Diagonal(Float32[1.0e6; 1 .+ (1:5) .* eps(Float32) .* 16])
+    for b_clust in (Float32.(1:6), ComplexF32.(1:6, 6:-1:1))
+        Kc = arnoldi(A_clust, b_clust; m = 5, reorth = true)
+        Vc = getV(Kc)
+        Xc = Vc[:, 1:Kc.m]
+        @test norm(Xc' * Xc - I) < 100eps(Float32)
+        @test norm(A_clust * Xc - Vc * getH(Kc)) / norm(A_clust) < 100eps(Float32)
+    end
+
+    # Targeted one-step Lanczos recurrence check detecting a missing u[j] += coeff(U, c)
+    for T_step in (Float64, ComplexF64)
+        Ah_step = Hermitian(T_step[2.0 1.0; 1.0 3.0])
+        Vh_step = zeros(T_step, 2, 2)
+        Vh_step[:, 1] = T_step[1.0 + 1.0e-6, 0.0]
+        uh_step = zeros(real(T_step), 1)
+        vh_step = zeros(real(T_step), 1)
+        ExponentialUtilities.lanczos_step!(
+            1, Ah_step, Vh_step, uh_step, vh_step; reorth = true
+        )
+        @test norm(
+            Ah_step * Vh_step[:, 1] - uh_step[1] * Vh_step[:, 1] - vh_step[1] * Vh_step[:, 2]
+        ) < 20eps(real(T_step)) * norm(Ah_step * Vh_step[:, 1])
+    end
+
+    # Augmented operators default to Arnoldi and reject explicit Lanczos reorth
+    A_aug = Diagonal([1.0, 2.0])
+    B_aug = reshape([0.0, 1.0], 2, 1)
+    M_aug = [1.0 0.0 0.0; 0.0 2.0 1.0; 0.0 0.0 0.0]
+    K_aug = KrylovSubspace{Float64}(2, 2, 1)
+    arnoldi!(
+        K_aug, (A_aug, B_aug), ([1.0, 0.0], zeros(1));
+        m = 2, l = 1, mu = 1.0, t = 0.0, reorth = true
+    )
+    V_aug = getV(K_aug)
+    @test norm(M_aug * V_aug[:, 1:2] - V_aug * getH(K_aug)[:, 1:2]) < 100eps(Float64)
+
+    K_aug_bad = KrylovSubspace{Float64}(2, 2, 1)
+    @test_throws ArgumentError arnoldi!(
+        K_aug_bad, (A_aug, B_aug), ([1.0, 0.0], zeros(1));
+        m = 2, l = 1, mu = 1.0, t = 0.0, ishermitian = true, reorth = true
+    )
+    @test_throws ArgumentError lanczos!(
+        K_aug_bad, (A_aug, B_aug), ([1.0, 0.0], zeros(1));
+        m = 2, l = 1, mu = 1.0, t = 0.0, reorth = true
+    )
 end
 
 @testset "PhivCache reuse (issue: cache reallocated every call)" begin
