@@ -295,23 +295,27 @@ end
 ##############################
 # Arnoldi
 ##############################
-# OpenBLAS `snrm2`/`dnrm2` can underflow squared entries below ~sqrt(floatmin(R)),
-# returning an inaccurate norm, and subnormal `dot`/`axpy!` operations can lose
-# precision or flip sign. Keeping `y` rescaled in-place by exact powers of two
-# (`2^(emin/2 - 3)`) during reorthogonalization keeps `dot`, `axpy!`, `norm`, and
-# normalization in normal range with zero rounding error, zero allocations, and
-# full GPU compatibility.
-@inline function _reorth_scale_exp(::Type{R}) where {R <: BlasFloat}
-    return (-exponent(floatmin(R)) ÷ 2) - 3
-end
+const _ReorthReal = Union{Float16, Float32, Float64}
+const _ReorthFloat = Union{
+    Float16, Float32, Float64, ComplexF16, ComplexF32, ComplexF64,
+}
 
-@inline function _needs_norm_rescale(β, n::Int)
-    R = typeof(β)
-    return !iszero(β) && β < oftype(β, 16) * sqrt(oftype(β, n) * floatmin(R))
+# Exact power-of-two rescaling keeps `applyA!`, `dot`, `axpy!`, `norm`, and
+# normalization away from subnormal underflow (and OpenBLAS `snrm2`/`dnrm2`
+# underflow inaccuracy below ~sqrt(floatmin)) with zero rounding error, zero
+# allocations, and full GPU compatibility.
+@inline _reorth_scale_exp(::Type{Float64}) = 508
+@inline _reorth_scale_exp(::Type{Float32}) = 60
+@inline _reorth_scale_exp(::Type{Float16}) = 12
+
+@inline function _needs_norm_rescale(β::R, n::Int) where {R <: _ReorthReal}
+    thresh = min(oftype(β, 16 * sqrt(Float64(n) * Float64(floatmin(R)))), oftype(β, 0.25))
+    return !iszero(β) && β < thresh
 end
+@inline _needs_norm_rescale(β, n::Int) = false
 
 @inline function _rescale_up!(y::AbstractVector{T}, β, nscales::Int) where {T}
-    if T <: BlasFloat
+    if T <: _ReorthFloat
         R = typeof(β)
         s = ldexp(one(R), _reorth_scale_exp(R))
         n = length(y)
@@ -324,7 +328,7 @@ end
     return β, nscales
 end
 
-@inline function _unscale_scalar(val, ::Type{R}, nscales::Int) where {R <: BlasFloat}
+@inline function _unscale_scalar(val, ::Type{R}, nscales::Int) where {R <: _ReorthReal}
     nscales == 0 && return val
     invs = ldexp(one(R), -_reorth_scale_exp(R))
     for _ in 1:nscales
@@ -333,6 +337,57 @@ end
     return val
 end
 @inline _unscale_scalar(val, ::Type, ::Int) = val
+
+@inline function _scale_scalar(val, ::Type{R}, nscales::Int) where {R <: _ReorthReal}
+    nscales == 0 && return val
+    s = ldexp(one(R), _reorth_scale_exp(R))
+    for _ in 1:nscales
+        val *= s
+    end
+    return val
+end
+@inline _scale_scalar(val, ::Type, ::Int) = val
+
+@inline function _min_nonzero_abs(y::AbstractVector{T}) where {T}
+    R = real(T)
+    m = zero(R)
+    for val in y
+        a = abs(val)
+        if !iszero(a) && (iszero(m) || a < m)
+            m = a
+        end
+    end
+    return m
+end
+
+@inline function _applyA_rescaled!(y, A, x::AbstractVector{T}, V, j, n, p) where {T}
+    applyA!(y, A, x, V, j, n, p)
+    β = norm(y)
+    if T <: _ReorthFloat
+        R = typeof(β)
+        if (iszero(β) || _needs_norm_rescale(β, length(y))) && norm(x) <= oftype(β, 2)
+            s = ldexp(one(R), _reorth_scale_exp(R))
+            invs = ldexp(one(R), -_reorth_scale_exp(R))
+            lmul!(s, x)
+            try
+                applyA!(y, A, x, V, j, n, p)
+            finally
+                lmul!(invs, x)
+            end
+            β_try = norm(y)
+            if iszero(β_try)
+                return β_try, 0
+            elseif isfinite(β_try)
+                return _rescale_up!(y, β_try, 1)
+            else
+                applyA!(y, A, x, V, j, n, p)
+                return _rescale_up!(y, β, 0)
+            end
+        end
+        return _rescale_up!(y, β, 0)
+    end
+    return β, 0
+end
 
 """
     arnoldi_step!(j, iop, A, V, H, n = -1, p = -1; reorth = false)
@@ -346,60 +401,74 @@ function arnoldi_step!(
         reorth::Bool = false
     ) where {AT, T, U}
     x, y = @view(V[:, j]), @view(V[:, j + 1])
-    applyA!(y, A, x, V, j, n, p)
+    if !reorth
+        applyA!(y, A, x, V, j, n, p)
 
-    # NOTE: H should always be Array
-    # on CUDA, we prefer to perform dot
-    # using CUBLAS and store the result in Array
-    # since the size of H is rather small
-    @inbounds for i in max(1, j - iop + 1):j
-        α = H[i, j] = coeff(U, dot(@view(V[:, i]), y))
-        axpy!(-α, @view(V[:, i]), y)
-    end
-    β = norm(y)
-    if reorth
-        β_s, nscales = _rescale_up!(y, β, 0)
-        if !iszero(β_s)
-            R = typeof(β_s)
-            η = oftype(β_s, 0.7071067811865476)
-            s = R <: BlasFloat ? ldexp(one(R), _reorth_scale_exp(R)) : one(R)
-            collapsed = true
-            for _ in 1:64
-                β_prev = β_s
-                @inbounds for i in max(1, j - iop + 1):j
-                    α = coeff(U, dot(@view(V[:, i]), y))
-                    H[i, j] += _unscale_scalar(α, R, nscales)
-                    axpy!(-α, @view(V[:, i]), y)
-                end
-                β_s, nscales_new = _rescale_up!(y, norm(y), nscales)
-                for _ in (nscales + 1):nscales_new
-                    β_prev *= s
-                end
-                nscales = nscales_new
-                if iszero(β_s) || iszero(_unscale_scalar(β_s, R, nscales))
-                    fill!(y, zero(T))
-                    β_s = zero(β_s)
-                    collapsed = false
-                    break
-                elseif β_s >= η * β_prev
-                    collapsed = false
-                    break
-                end
-            end
-            if collapsed
-                fill!(y, zero(T))
-                β_s = zero(β_s)
-            end
+        # NOTE: H should always be Array
+        # on CUDA, we prefer to perform dot
+        # using CUBLAS and store the result in Array
+        # since the size of H is rather small
+        @inbounds for i in max(1, j - iop + 1):j
+            α = H[i, j] = coeff(U, dot(@view(V[:, i]), y))
+            axpy!(-α, @view(V[:, i]), y)
         end
-        β = _unscale_scalar(β_s, typeof(β_s), nscales)
+        β = norm(y)
         H[j + 1, j] = β
         iszero(β) && return β
-        @. y /= β_s
+        @. y /= β
         return β
     end
+
+    β0, nscales = _applyA_rescaled!(y, A, x, V, j, n, p)
+    R = typeof(β0)
+    m_floor = R === BigFloat ? _min_nonzero_abs(y) : zero(R)
+
+    @inbounds for i in max(1, j - iop + 1):j
+        vi = @view(V[:, i])
+        di = real(dot(vi, vi))
+        α_s = iszero(di) ? zero(U) : coeff(U, dot(vi, y) / di)
+        H[i, j] = _unscale_scalar(α_s, R, nscales)
+        axpy!(-α_s, vi, y)
+    end
+    if R === BigFloat
+        m2 = _min_nonzero_abs(y)
+        if !iszero(m2) && (iszero(m_floor) || m2 < m_floor)
+            m_floor = m2
+        end
+    end
+    β_s, nscales = _rescale_up!(y, norm(y), nscales)
+    if !iszero(β_s) && isfinite(β_s)
+        η = oftype(β_s, 0.7071067811865476)
+        s = R <: _ReorthReal ? ldexp(one(R), _reorth_scale_exp(R)) : one(R)
+        collapse_thresh = R === BigFloat ? eps(R)^4 * m_floor : zero(R)
+        while true
+            β_prev = β_s
+            @inbounds for i in max(1, j - iop + 1):j
+                vi = @view(V[:, i])
+                di = real(dot(vi, vi))
+                α = iszero(di) ? zero(U) : coeff(U, dot(vi, y) / di)
+                H[i, j] += _unscale_scalar(α, R, nscales)
+                axpy!(-α, vi, y)
+            end
+            β_s, nscales_new = _rescale_up!(y, norm(y), nscales)
+            for _ in (nscales + 1):nscales_new
+                β_prev *= s
+            end
+            nscales = nscales_new
+            if iszero(β_s) || iszero(_unscale_scalar(β_s, R, nscales)) ||
+                    (R === BigFloat && β_s < collapse_thresh)
+                fill!(y, zero(T))
+                β_s = zero(β_s)
+                break
+            elseif !isfinite(β_s) || β_s >= η * β_prev
+                break
+            end
+        end
+    end
+    β = _unscale_scalar(β_s, R, nscales)
     H[j + 1, j] = β
     iszero(β) && return β
-    @. y /= β
+    @. y /= β_s
     return β
 end
 
@@ -501,56 +570,71 @@ function lanczos_step!(
         reorth::Bool = false
     ) where {B, T, U}
     x, y = @view(V[:, j]), @view(V[:, j + 1])
-    applyA!(y, A, x, V, j, n, p)
-    α = u[j] = coeff(U, dot(x, y))
-    axpy!(-α, x, y)
-    j > 1 && axpy!(-v[j - 1], @view(V[:, j - 1]), y)
-    β = norm(y)
-    if reorth
-        β_s, nscales = _rescale_up!(y, β, 0)
-        if !iszero(β_s)
-            R = typeof(β_s)
-            η = oftype(β_s, 0.7071067811865476)
-            s = R <: BlasFloat ? ldexp(one(R), _reorth_scale_exp(R)) : one(R)
-            collapsed = true
-            for _ in 1:64
-                β_prev = β_s
-                @inbounds for i in 1:j
-                    c = dot(@view(V[:, i]), y)
-                    if i == j
-                        u[j] += coeff(U, _unscale_scalar(c, R, nscales))
-                    end
-                    axpy!(-c, @view(V[:, i]), y)
-                end
-                β_s, nscales_new = _rescale_up!(y, norm(y), nscales)
-                for _ in (nscales + 1):nscales_new
-                    β_prev *= s
-                end
-                nscales = nscales_new
-                if iszero(β_s) || iszero(_unscale_scalar(β_s, R, nscales))
-                    fill!(y, zero(T))
-                    β_s = zero(β_s)
-                    collapsed = false
-                    break
-                elseif β_s >= η * β_prev
-                    collapsed = false
-                    break
-                end
-            end
-            if collapsed
-                fill!(y, zero(T))
-                β_s = zero(β_s)
-            end
-        end
-        β = _unscale_scalar(β_s, typeof(β_s), nscales)
+    if !reorth
+        applyA!(y, A, x, V, j, n, p)
+        α = u[j] = coeff(U, dot(x, y))
+        axpy!(-α, x, y)
+        j > 1 && axpy!(-v[j - 1], @view(V[:, j - 1]), y)
+        β = norm(y)
         v[j] = β
         iszero(β) && return β
-        @. y /= β_s
+        @. y /= β
         return β
     end
+
+    β0, nscales = _applyA_rescaled!(y, A, x, V, j, n, p)
+    R = typeof(β0)
+    m_floor = R === BigFloat ? _min_nonzero_abs(y) : zero(R)
+
+    dj = real(dot(x, x))
+    α_s = iszero(dj) ? zero(U) : coeff(U, dot(x, y) / dj)
+    u[j] = _unscale_scalar(α_s, R, nscales)
+    axpy!(-α_s, x, y)
+    if j > 1
+        vprev_s = _scale_scalar(v[j - 1], R, nscales)
+        axpy!(-vprev_s, @view(V[:, j - 1]), y)
+    end
+    if R === BigFloat
+        m2 = _min_nonzero_abs(y)
+        if !iszero(m2) && (iszero(m_floor) || m2 < m_floor)
+            m_floor = m2
+        end
+    end
+    β_s, nscales = _rescale_up!(y, norm(y), nscales)
+    if !iszero(β_s) && isfinite(β_s)
+        η = oftype(β_s, 0.7071067811865476)
+        s = R <: _ReorthReal ? ldexp(one(R), _reorth_scale_exp(R)) : one(R)
+        collapse_thresh = R === BigFloat ? eps(R)^4 * m_floor : zero(R)
+        while true
+            β_prev = β_s
+            @inbounds for i in 1:j
+                vi = @view(V[:, i])
+                di = real(dot(vi, vi))
+                c = iszero(di) ? zero(T) : dot(vi, y) / di
+                if i == j
+                    u[j] += coeff(U, _unscale_scalar(c, R, nscales))
+                end
+                axpy!(-c, vi, y)
+            end
+            β_s, nscales_new = _rescale_up!(y, norm(y), nscales)
+            for _ in (nscales + 1):nscales_new
+                β_prev *= s
+            end
+            nscales = nscales_new
+            if iszero(β_s) || iszero(_unscale_scalar(β_s, R, nscales)) ||
+                    (R === BigFloat && β_s < collapse_thresh)
+                fill!(y, zero(T))
+                β_s = zero(β_s)
+                break
+            elseif !isfinite(β_s) || β_s >= η * β_prev
+                break
+            end
+        end
+    end
+    β = _unscale_scalar(β_s, R, nscales)
     v[j] = β
     iszero(β) && return β
-    @. y /= β
+    @. y /= β_s
     return β
 end
 

@@ -1022,6 +1022,110 @@ end
         @test w_jl isa JLArray
         @test Array(w_jl) ≈ Float32[exp(1.0f0), exp(2.0f0)] rtol = 1.0f-5
     end
+
+    # Subnormal operators near nextfloat(0): rescale before applyA! and projection
+    for T_subop in (Float32, Float64, ComplexF32, ComplexF64)
+        R_subop = real(T_subop)
+        q_subop = nextfloat(zero(R_subop))
+        rtol_subop = R_subop == Float32 ? 1.0f-4 : 1.0e-11
+        A_sub1 = Diagonal(T_subop[3 * q_subop, 3 * q_subop, 5 * q_subop, 5 * q_subop])
+        b_sub1 = ones(T_subop, 4)
+        A_sub2 = Diagonal(fill(T_subop(q_subop), 3))
+        b_sub2 = T_subop[1, 2, 3]
+        for isherm in (true, false)
+            K_sub1 = arnoldi(A_sub1, b_sub1; m = 4, tol = 0, ishermitian = isherm, reorth = true)
+            X_sub1 = getV(K_sub1)[:, 1:K_sub1.m]
+            @test K_sub1.m == 2
+            @test K_sub1.wasbreakdown
+            @test K_sub1.H[2, 1] ≈ q_subop rtol = rtol_subop
+            @test K_sub1.H[1, 1] ≈ 4 * q_subop rtol = rtol_subop
+            @test opnorm(X_sub1' * X_sub1 - I) < rtol_subop
+
+            K_sub2 = arnoldi(A_sub2, b_sub2; tol = 0, ishermitian = isherm, reorth = true)
+            @test K_sub2.m == 1
+            @test K_sub2.wasbreakdown
+            @test iszero(K_sub2.H[2, 1])
+
+            if R_subop == Float32
+                w_sub1 = expv(inv(Float64(q_subop)), A_sub1, b_sub1; m = 4, tol = 0, ishermitian = isherm, reorth = true)
+                @test w_sub1 ≈ T_subop[exp(3.0), exp(3.0), exp(5.0), exp(5.0)] rtol = rtol_subop
+                w_sub2 = expv(inv(Float64(q_subop)), A_sub2, b_sub2; tol = 0, ishermitian = isherm, reorth = true)
+                @test w_sub2 ≈ exp(1.0) .* b_sub2 rtol = rtol_subop
+            end
+        end
+    end
+
+    q32_jl = nextfloat(0.0f0)
+    A32_sub_jl = JLArray(Matrix(Diagonal(Float32[3 * q32_jl, 3 * q32_jl, 5 * q32_jl, 5 * q32_jl])))
+    b32_sub_jl = JLArray(ones(Float32, 4))
+    for isherm in (true, false)
+        w32_sub_jl = expv(inv(Float64(q32_jl)), A32_sub_jl, b32_sub_jl; m = 4, tol = 0, ishermitian = isherm, reorth = true)
+        @test w32_sub_jl isa JLArray
+        @test Array(w32_sub_jl) ≈ Float32[exp(3.0), exp(3.0), exp(5.0), exp(5.0)] rtol = 1.0f-4
+    end
+
+    # Mixed-scale operator overflow guard inside pre-applyA! rescaling
+    A_mix = Float32[2.0f0^80 -2.0f0^80; 0 1.0f-30]
+    b_mix = Float32[1, 1]
+    K_mix = arnoldi(A_mix, b_mix; tol = 0, ishermitian = false, reorth = true)
+    @test K_mix.m == 2
+    @test all(isfinite, getV(K_mix))
+    @test all(isfinite, getH(K_mix))
+
+    # BigFloat extreme scale separation (>64 DGKS passes) and identity collapse
+    setprecision(256) do
+        s_bf = BigFloat(2)^16384
+        c_bf = BigFloat(11365)
+        A_bf = BigFloat[-s_bf 0 1; 0 -s_bf 1; 1 1 c_bf * s_bf]
+        b_bf = BigFloat[1, 1, 0]
+        δ_bf = sqrt((c_bf + 1)^2 + 8 / s_bf^2)
+        ref_bf3 = 2 * (exp((c_bf - 1 + δ_bf) / 2) - exp((c_bf - 1 - δ_bf) / 2)) / (s_bf * δ_bf)
+        for isherm in (true, false)
+            K_bf = arnoldi(A_bf, b_bf; ishermitian = isherm, reorth = true, tol = 0)
+            @test K_bf.m == 2
+            @test K_bf.wasbreakdown
+            @test K_bf.H[2, 1] ≈ sqrt(BigFloat(2))
+            w_bf = expv(inv(s_bf), A_bf, b_bf; ishermitian = isherm, reorth = true, tol = 0)
+            @test w_bf[3] ≈ ref_bf3 rtol = 1.0e-15
+        end
+
+        A_bf_id = Diagonal(ones(BigFloat, 2))
+        b_bf_id = ones(BigFloat, 2)
+        for isherm in (true, false)
+            K_bf_id = arnoldi(A_bf_id, b_bf_id; ishermitian = isherm, tol = 0, reorth = true)
+            @test K_bf_id.m == 1
+            @test K_bf_id.wasbreakdown
+            @test iszero(K_bf_id.H[2, 1])
+        end
+    end
+
+    # Float16 identity orthogonality and breakdown
+    for isherm in (true, false), tol_f16 in (1.0e-7, 0)
+        K_f16 = arnoldi(
+            Diagonal(ones(Float16, 3)), ones(Float16, 3);
+            tol = tol_f16, ishermitian = isherm, reorth = true
+        )
+        X_f16 = Float64.(getV(K_f16)[:, 1:K_f16.m])
+        @test K_f16.m == 1
+        @test K_f16.wasbreakdown
+        @test norm(X_f16' * X_f16 - I) < 1.0e-2
+    end
+
+    # Scaled identities with nonuniform starting vectors at tol = 0
+    for (a_id, b_id) in ((floatmin(Float64), [1.0, 2.0, 3.0]), (16.0, [1.0, 6.0, 9.0]))
+        for isherm in (true, false)
+            K_uid = arnoldi(Diagonal(fill(a_id, 3)), b_id; ishermitian = isherm, reorth = true, tol = 0)
+            @test K_uid.m == 1
+            @test K_uid.wasbreakdown
+            @test iszero(K_uid.H[2, 1])
+        end
+    end
+
+    # NaN termination guard
+    for isherm in (true, false)
+        K_nan = arnoldi(fill(NaN, 2, 2), ones(2); ishermitian = isherm, reorth = true)
+        @test all(isnan, getV(K_nan)[:, 2])
+    end
 end
 
 @testset "PhivCache reuse (issue: cache reallocated every call)" begin
