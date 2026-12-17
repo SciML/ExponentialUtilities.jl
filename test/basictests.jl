@@ -728,20 +728,115 @@ end
     Random.seed!(0)
     n = 20
     m = 5
-    A = zeros(2n,2n)
-    @views(A[1:n,n+1:2n]) .= 1e10 .* randn(n, n)
-    @views(A[n+1:2n,n+1:2n]) .= randn(n, n)
-    @views(A[1:n,1:n]) .= randn(n, n)
+    A = zeros(2n, 2n)
+    @views(A[1:n, (n + 1):2n]) .= 1.0e10 .* randn(n, n)
+    @views(A[(n + 1):2n, (n + 1):2n]) .= randn(n, n)
+    @views(A[1:n, 1:n]) .= randn(n, n)
     b = randn(2n)
-    Ks = arnoldi(A, b; m = m,reorth=false)
-    V1 = getV(Ks)[:,1:Ks.m]
-    Ks = arnoldi(A, b; m = m,reorth=true)
-    V2 = getV(Ks)[:,1:Ks.m]
-    # first vectors are equal 
-    @test V1[:,1] ≈ V2[:,1]
+    Ks = arnoldi(A, b; m = m, reorth = false)
+    V1 = getV(Ks)[:, 1:Ks.m]
+    Ks = arnoldi(A, b; m = m, reorth = true)
+    V2 = getV(Ks)[:, 1:Ks.m]
+    # first vectors are equal
+    @test V1[:, 1] ≈ V2[:, 1]
     # non-reorth Arnoldi leads to poor orthogonalisation while reorth keeps this to near machine precision
     @test norm(V1' * V1 - I) > 100eps(Float64) && norm(V2' * V2 - I) < 100eps(Float64)
-       
+    @test norm(A * V2 - getV(Ks) * getH(Ks)) < 100eps(Float64) * opnorm(A, 2) * sqrt(Ks.m)
+end
+
+@testset "Arnoldi and Lanczos reorthogonalization" begin
+    # Single-step recurrence check that detects a missing H[i, j] += α update
+    A_step = [
+        0.0 1.0 0.0 0.0;
+        1.0 0.0 0.0 0.0;
+        0.0 1.0 1.0 0.0;
+        0.0 0.0 1.0 0.0
+    ]
+    V_step = zeros(4, 4)
+    V_step[1, 1] = 1.0
+    V_step[2, 2] = 1.0
+    V_step[1, 3] = 1 / sqrt(2)
+    V_step[3, 3] = 1 / sqrt(2)
+    H_step = zeros(4, 3)
+    ExponentialUtilities.arnoldi_step!(3, 3, A_step, V_step, H_step; reorth = true)
+    @test norm(A_step * V_step[:, 3] - V_step * H_step[:, 3]) <
+        20eps(Float64) * norm(A_step * V_step[:, 3])
+
+    # Exact zero residual / happy breakdown at tol = 0 (Arnoldi and Lanczos)
+    A_bd = Matrix{Float64}(I, 6, 6)
+    A_bd[1, 6] = 1
+    b_exact = [1.0; zeros(5)]
+    for reorth in (false, true)
+        Ks_bd = arnoldi(A_bd, b_exact; m = 2, tol = 0, reorth = reorth)
+        @test Ks_bd.m == 1
+        @test Ks_bd.wasbreakdown
+        @test all(isfinite, getV(Ks_bd))
+        @test all(isfinite, getH(Ks_bd))
+    end
+    w_exact = expv(0.1, A_bd, b_exact; m = 2, tol = 0, reorth = true)
+    @test all(isfinite, w_exact)
+    @test w_exact ≈ exp(0.1) * b_exact
+
+    b_bd = [ones(5); 0.0]
+    w_bd = expv(0.1, A_bd, b_bd; m = 2, tol = 0, reorth = true)
+    @test all(isfinite, w_bd)
+    @test w_bd ≈ exp(0.1 * A_bd) * b_bd
+
+    Ah_bd = Diagonal([1.0; 2.0:6.0])
+    Ksh_bd = arnoldi(Ah_bd, b_exact; m = 2, tol = 0, reorth = true)
+    @test Ksh_bd.m == 1
+    @test Ksh_bd.wasbreakdown
+    @test all(isfinite, getV(Ksh_bd))
+    @test all(isfinite, getH(Ksh_bd))
+    wh_exact = expv(0.1, Ah_bd, b_exact; m = 2, tol = 0, reorth = true)
+    @test all(isfinite, wh_exact)
+    @test wh_exact ≈ exp(0.1) * b_exact
+
+    # Real diagonal Hermitian / Lanczos reorthogonalization
+    A_diag = Diagonal([1.0e5; 1.0:39.0])
+    b_diag = ones(40)
+    m_diag = 15
+    Ks1 = arnoldi(A_diag, b_diag; m = m_diag, reorth = false)
+    V1 = getV(Ks1)[:, 1:m_diag]
+    @test norm(V1' * V1 - I) > 1.0
+
+    Ks2 = arnoldi(A_diag, b_diag; m = m_diag, reorth = true)
+    V2 = getV(Ks2)[:, 1:m_diag]
+    H2 = getH(Ks2)
+    @test norm(V2' * V2 - I) < 100eps(Float64)
+    @test norm(A_diag * V2 - getV(Ks2) * H2) < 100eps(Float64) * 1.0e5 * sqrt(m_diag)
+    @test ishermitian(H2[1:m_diag, 1:m_diag])
+    @test expv(1.0e-5, A_diag, b_diag; m = m_diag, reorth = true) ≈
+        exp(1.0e-5 * A_diag) * b_diag
+
+    Ks3 = arnoldi(A_diag, b_diag; m = m_diag, ishermitian = false, reorth = true)
+    V3 = getV(Ks3)[:, 1:m_diag]
+    @test norm(V3' * V3 - I) < 100eps(Float64)
+
+    # Complex Hermitian Lanczos reorthogonalization
+    Random.seed!(42)
+    Q_c = Matrix(qr(randn(ComplexF64, 40, 40)).Q)
+    Ac = Hermitian(Q_c * Diagonal([1.0e6; 1.0:39.0]) * Q_c')
+    bc = randn(ComplexF64, 40)
+    mc = 20
+    Ksc1 = arnoldi(Ac, bc; m = mc, reorth = false)
+    Vc1 = getV(Ksc1)[:, 1:mc]
+    @test norm(Vc1' * Vc1 - I) > 1.0
+
+    Ksc2 = arnoldi(Ac, bc; m = mc, reorth = true)
+    Vc2 = getV(Ksc2)[:, 1:mc]
+    @test norm(Vc2' * Vc2 - I) < 100eps(Float64)
+    @test norm(Ac * Vc2 - getV(Ksc2) * getH(Ksc2)) < 100eps(Float64) * 1.0e6 * sqrt(mc)
+
+    # Incomplete orthogonalization (iop > 0) and phiv keyword forwarding
+    Random.seed!(7)
+    An = randn(20, 20) / 5
+    bn = randn(20)
+    Ks_iop = arnoldi(An, bn; m = 5, iop = 2, reorth = true)
+    @test norm(An * getV(Ks_iop)[:, 1:5] - getV(Ks_iop) * getH(Ks_iop)) <
+        100eps(Float64) * opnorm(An, 2) * sqrt(5)
+    @test phiv(0.1, An, bn, 2; m = 5, reorth = true) ≈
+        phiv(0.1, An, bn, 2; m = 5, reorth = false)
 end
 
 @testset "PhivCache reuse (issue: cache reallocated every call)" begin

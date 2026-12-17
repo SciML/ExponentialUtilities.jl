@@ -119,7 +119,7 @@ end
 # Arnoldi/Lanczos with custom IOP
 ## High-level interface
 """
-    arnoldi(A,b[;m,tol,opnorm,iop]) -> Ks
+    arnoldi(A,b[;m,tol,opnorm,iop,reorth]) -> Ks
 
 Perform Arnoldi iterations to obtain the Krylov subspace ``K_m(A, b)``.
 
@@ -300,7 +300,7 @@ function arnoldi_step!(
         j::Integer, iop::Integer, A::AT,
         V::AbstractMatrix{T}, H::AbstractMatrix{U},
         n::Int = -1, p::Int = -1;
-        reorth::Bool=false,
+        reorth::Bool = false
     ) where {AT, T, U}
     x, y = @view(V[:, j]), @view(V[:, j + 1])
     applyA!(y, A, x, V, j, n, p)
@@ -314,7 +314,7 @@ function arnoldi_step!(
         axpy!(-α, @view(V[:, i]), y)
     end
 
-    if reorth # simple re-orthogonalisation applied to the same window as above
+    if reorth
         @inbounds for i in max(1, j - iop + 1):j
             α = coeff(U, dot(@view(V[:, i]), y))
             H[i, j] += α
@@ -322,12 +322,13 @@ function arnoldi_step!(
         end
     end
     β = H[j + 1, j] = norm(y)
+    iszero(β) && return β
     @. y /= β
     return β
 end
 
 """
-    arnoldi!(Ks,A,b[;tol,m,opnorm,iop,init]) -> Ks
+    arnoldi!(Ks,A,b[;tol,m,opnorm,iop,init,reorth]) -> Ks
 
 Populate an existing [`KrylovSubspace`](@ref) without allocating its basis.
 
@@ -347,7 +348,10 @@ Populate an existing [`KrylovSubspace`](@ref) without allocating its basis.
   - `iop`: incomplete-orthogonalization length; `0` performs full Arnoldi.
   - `init`, `t`, `mu`, `l`: advanced controls for continuing or augmented
     Krylov constructions.
-  - `reorth`: re-orthogonalise each new basis vector after construction
+  - `reorth`: perform an additional modified Gram-Schmidt reorthogonalization
+    pass over the active `iop` window (or full reorthogonalization when
+    dispatching to [`lanczos!`](@ref)) before normalization; defaults to
+    `false`.
 
 # Returns
 
@@ -369,12 +373,15 @@ function arnoldi!(
         opnorm = nothing, iop::Int = 0,
         init::Int = 0, t::Number = NaN, mu::Number = NaN,
         l::Int = -1,
-        reorth = false,
+        reorth::Bool = false
     ) where {T1 <: Number, U <: Number, AT}
     Ks.wasbreakdown = false
 
     ishermitian &&
-        return lanczos!(Ks, A, b; tol = tol, m = m, init = init, t = t, mu = mu, l = l)
+        return lanczos!(
+        Ks, A, b; tol = tol, m = m, init = init, t = t, mu = mu, l = l,
+        reorth = reorth
+    )
     m > Ks.maxiter ? resize!(Ks, m) : Ks.m = m # might change if happy-breakdown occurs
     @inbounds V, H = getV(Ks), getH(Ks)
     b′, b_aug, n, p = checkdims(A, b, V)
@@ -387,8 +394,8 @@ function arnoldi!(
     iszero(Ks.beta) && return Ks
     iszero(iop) && (iop = m)
     for j in init:m
-        beta = arnoldi_step!(j, iop, A, V, H, n, p; reorth=reorth)
-        if beta < tol # happy-breakdown
+        beta = arnoldi_step!(j, iop, A, V, H, n, p; reorth = reorth)
+        if beta < tol || iszero(beta) # happy-breakdown
             Ks.m = j
             Ks.wasbreakdown = true
             break
@@ -411,14 +418,25 @@ function lanczos_step!(
         V::AbstractMatrix{T},
         u::AbstractVector{U},
         v::AbstractVector{B},
-        n::Int = -1, p::Int = -1
+        n::Int = -1, p::Int = -1;
+        reorth::Bool = false
     ) where {B, T, U}
     x, y = @view(V[:, j]), @view(V[:, j + 1])
     applyA!(y, A, x, V, j, n, p)
     α = u[j] = coeff(U, dot(x, y))
     axpy!(-α, x, y)
     j > 1 && axpy!(-v[j - 1], @view(V[:, j - 1]), y)
+    if reorth
+        @inbounds for i in 1:j
+            c = dot(@view(V[:, i]), y)
+            if i == j
+                u[j] += coeff(U, c)
+            end
+            axpy!(-c, @view(V[:, i]), y)
+        end
+    end
     β = v[j] = norm(y)
+    iszero(β) && return β
     @. y /= β
     return β
 end
@@ -442,7 +460,7 @@ end
 realview(::Type{R}, V::AbstractVector{R}) where {R} = V
 
 """
-    lanczos!(Ks,A,b[;tol,m,opnorm]) -> Ks
+    lanczos!(Ks,A,b[;tol,m,opnorm,reorth]) -> Ks
 
 Populate an existing [`KrylovSubspace`](@ref) with the Lanczos recurrence for
 a Hermitian operator.
@@ -456,8 +474,10 @@ a Hermitian operator.
 # Keywords
 
 `tol`, `m`, `opnorm`, `init`, `t`, `mu`, and `l` have the same role as for
-[`arnoldi!`](@ref). Call this only when `A` is Hermitian for the scalar product
-implemented by `mul!`.
+[`arnoldi!`](@ref). Set `reorth = true` to perform full reorthogonalization
+against all previous basis vectors before normalization (defaults to `false`).
+Call this only when `A` is Hermitian for the scalar product implemented by
+`mul!`.
 
 # Returns
 
@@ -479,7 +499,8 @@ function lanczos!(
         tol = 1.0e-7, m = min(Ks.maxiter, size(A, 1)),
         opnorm = nothing,
         init::Int = 0, t::Number = NaN, mu::Number = NaN,
-        l::Int = -1
+        l::Int = -1,
+        reorth::Bool = false
     ) where {T1 <: Number, U <: Number, B, AT}
     Ks.wasbreakdown = false
 
@@ -499,7 +520,8 @@ function lanczos!(
         v = realview(B, @diagview(H, -1))
     end
     for j in 1:m
-        if tol > lanczos_step!(j, A, V, u, v, n, p)
+        beta = lanczos_step!(j, A, V, u, v, n, p; reorth = reorth)
+        if beta < tol || iszero(beta)
             # happy-breakdown
             Ks.m = j
             Ks.wasbreakdown = true
