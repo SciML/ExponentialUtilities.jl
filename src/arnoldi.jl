@@ -296,42 +296,43 @@ end
 # Arnoldi
 ##############################
 # OpenBLAS `snrm2`/`dnrm2` can underflow squared entries below ~sqrt(floatmin(R)),
-# returning an inaccurate norm. Rescaling by an exact power of two (`2^(3*emin/4)`)
-# keeps normal vectors away from the underflow zone with zero rounding error, zero
-# allocations, and full GPU compatibility.
+# returning an inaccurate norm, and subnormal `dot`/`axpy!` operations can lose
+# precision or flip sign. Keeping `y` rescaled in-place by exact powers of two
+# (`2^(emin/2 - 3)`) during reorthogonalization keeps `dot`, `axpy!`, `norm`, and
+# normalization in normal range with zero rounding error, zero allocations, and
+# full GPU compatibility.
+@inline function _reorth_scale_exp(::Type{R}) where {R <: BlasFloat}
+    return (-exponent(floatmin(R)) ÷ 2) - 3
+end
+
 @inline function _needs_norm_rescale(β, n::Int)
     R = typeof(β)
     return !iszero(β) && β < oftype(β, 16) * sqrt(oftype(β, n) * floatmin(R))
 end
 
-@inline function _safe_norm(y::AbstractVector{T}) where {T}
-    β = norm(y)
-    if T <: BlasFloat && _needs_norm_rescale(β, length(y))
+@inline function _rescale_up!(y::AbstractVector{T}, β, nscales::Int) where {T}
+    if T <: BlasFloat
         R = typeof(β)
-        scale_exp = (-exponent(floatmin(R)) * 3) ÷ 4
-        s = ldexp(one(R), scale_exp)
-        invs = ldexp(one(R), -scale_exp)
-        lmul!(s, y)
-        β_scaled = norm(y)
-        lmul!(invs, y)
-        β = β_scaled * invs
+        s = ldexp(one(R), _reorth_scale_exp(R))
+        n = length(y)
+        while nscales < 4 && _needs_norm_rescale(β, n)
+            lmul!(s, y)
+            nscales += 1
+            β = norm(y)
+        end
     end
-    return β
+    return β, nscales
 end
 
-@inline function _normalize_safe!(y::AbstractVector{T}, β) where {T}
-    if T <: BlasFloat && _needs_norm_rescale(β, length(y))
-        R = typeof(β)
-        scale_exp = (-exponent(floatmin(R)) * 3) ÷ 4
-        s = ldexp(one(R), scale_exp)
-        lmul!(s, y)
-        β_scaled = norm(y)
-        @. y /= β_scaled
-        return nothing
+@inline function _unscale_scalar(val, ::Type{R}, nscales::Int) where {R <: BlasFloat}
+    nscales == 0 && return val
+    invs = ldexp(one(R), -_reorth_scale_exp(R))
+    for _ in 1:nscales
+        val *= invs
     end
-    @. y /= β
-    return nothing
+    return val
 end
+@inline _unscale_scalar(val, ::Type, ::Int) = val
 
 """
     arnoldi_step!(j, iop, A, V, H, n = -1, p = -1; reorth = false)
@@ -355,42 +356,50 @@ function arnoldi_step!(
         α = H[i, j] = coeff(U, dot(@view(V[:, i]), y))
         axpy!(-α, @view(V[:, i]), y)
     end
-    β = reorth ? _safe_norm(y) : norm(y)
-    if reorth && !iszero(β)
-        R = typeof(β)
-        if β < floatmin(R)
-            fill!(y, zero(T))
-            β = zero(β)
-        else
-            η = oftype(β, 0.7071067811865476)
+    β = norm(y)
+    if reorth
+        β_s, nscales = _rescale_up!(y, β, 0)
+        if !iszero(β_s)
+            R = typeof(β_s)
+            η = oftype(β_s, 0.7071067811865476)
+            s = R <: BlasFloat ? ldexp(one(R), _reorth_scale_exp(R)) : one(R)
             collapsed = true
-            for _ in 1:4
-                β_prev = β
+            for _ in 1:64
+                β_prev = β_s
                 @inbounds for i in max(1, j - iop + 1):j
                     α = coeff(U, dot(@view(V[:, i]), y))
-                    H[i, j] += α
+                    H[i, j] += _unscale_scalar(α, R, nscales)
                     axpy!(-α, @view(V[:, i]), y)
                 end
-                β = _safe_norm(y)
-                if iszero(β) || β < floatmin(R)
+                β_s, nscales_new = _rescale_up!(y, norm(y), nscales)
+                for _ in (nscales + 1):nscales_new
+                    β_prev *= s
+                end
+                nscales = nscales_new
+                if iszero(β_s) || iszero(_unscale_scalar(β_s, R, nscales))
                     fill!(y, zero(T))
-                    β = zero(β)
+                    β_s = zero(β_s)
                     collapsed = false
                     break
-                elseif β >= η * β_prev
+                elseif β_s >= η * β_prev
                     collapsed = false
                     break
                 end
             end
             if collapsed
                 fill!(y, zero(T))
-                β = zero(β)
+                β_s = zero(β_s)
             end
         end
+        β = _unscale_scalar(β_s, typeof(β_s), nscales)
+        H[j + 1, j] = β
+        iszero(β) && return β
+        @. y /= β_s
+        return β
     end
     H[j + 1, j] = β
     iszero(β) && return β
-    reorth ? _normalize_safe!(y, β) : (@. y /= β)
+    @. y /= β
     return β
 end
 
@@ -496,44 +505,52 @@ function lanczos_step!(
     α = u[j] = coeff(U, dot(x, y))
     axpy!(-α, x, y)
     j > 1 && axpy!(-v[j - 1], @view(V[:, j - 1]), y)
-    β = reorth ? _safe_norm(y) : norm(y)
-    if reorth && !iszero(β)
-        R = typeof(β)
-        if β < floatmin(R)
-            fill!(y, zero(T))
-            β = zero(β)
-        else
-            η = oftype(β, 0.7071067811865476)
+    β = norm(y)
+    if reorth
+        β_s, nscales = _rescale_up!(y, β, 0)
+        if !iszero(β_s)
+            R = typeof(β_s)
+            η = oftype(β_s, 0.7071067811865476)
+            s = R <: BlasFloat ? ldexp(one(R), _reorth_scale_exp(R)) : one(R)
             collapsed = true
-            for _ in 1:4
-                β_prev = β
+            for _ in 1:64
+                β_prev = β_s
                 @inbounds for i in 1:j
                     c = dot(@view(V[:, i]), y)
                     if i == j
-                        u[j] += coeff(U, c)
+                        u[j] += coeff(U, _unscale_scalar(c, R, nscales))
                     end
                     axpy!(-c, @view(V[:, i]), y)
                 end
-                β = _safe_norm(y)
-                if iszero(β) || β < floatmin(R)
+                β_s, nscales_new = _rescale_up!(y, norm(y), nscales)
+                for _ in (nscales + 1):nscales_new
+                    β_prev *= s
+                end
+                nscales = nscales_new
+                if iszero(β_s) || iszero(_unscale_scalar(β_s, R, nscales))
                     fill!(y, zero(T))
-                    β = zero(β)
+                    β_s = zero(β_s)
                     collapsed = false
                     break
-                elseif β >= η * β_prev
+                elseif β_s >= η * β_prev
                     collapsed = false
                     break
                 end
             end
             if collapsed
                 fill!(y, zero(T))
-                β = zero(β)
+                β_s = zero(β_s)
             end
         end
+        β = _unscale_scalar(β_s, typeof(β_s), nscales)
+        v[j] = β
+        iszero(β) && return β
+        @. y /= β_s
+        return β
     end
     v[j] = β
     iszero(β) && return β
-    reorth ? _normalize_safe!(y, β) : (@. y /= β)
+    @. y /= β
     return β
 end
 

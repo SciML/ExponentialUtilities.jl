@@ -963,6 +963,65 @@ end
             @test norm(A_fm * X_fm - V_fm * getH(K_fm)) / norm(A_fm) < 100eps(T_fm)
         end
     end
+
+    # Multi-pass DGKS (>4 passes) on extreme operator scale separation
+    s32 = 2.0f0^100
+    A32_mp = Float32[-s32 0 1; 0 -s32 1; 1 1 74 * s32]
+    b32_mp = Float32[1, 1, 0]
+    w32_mp_ref = Float32.(exponential!(inv(big(s32)) * big.(A32_mp), ExpMethodGeneric()) * big.(b32_mp))
+    for isherm in (true, false)
+        K32_mp = arnoldi(A32_mp, b32_mp; m = 3, tol = 0, ishermitian = isherm, reorth = true)
+        V32_mp = getV(K32_mp)
+        X32_mp = V32_mp[:, 1:K32_mp.m]
+        @test K32_mp.m == 2
+        @test K32_mp.wasbreakdown
+        @test opnorm(X32_mp' * X32_mp - I) < 1.0f-5
+        w32_mp = expv(inv(s32), A32_mp, b32_mp; m = 3, tol = 0, ishermitian = isherm, reorth = true)
+        @test w32_mp ≈ w32_mp_ref rtol = 1.0f-3
+    end
+
+    s64 = 2.0^220
+    A64_mp = Float64[-s64 0 1; 0 -s64 1; 1 1 158 * s64]
+    b64_mp = Float64[1, 1, 0]
+    w64_mp_ref = Float64.(exponential!(inv(big(s64)) * big.(A64_mp), ExpMethodGeneric()) * big.(b64_mp))
+    for isherm in (true, false)
+        K64_mp = arnoldi(A64_mp, b64_mp; m = 3, tol = 0, ishermitian = isherm, reorth = true)
+        V64_mp = getV(K64_mp)
+        X64_mp = V64_mp[:, 1:K64_mp.m]
+        @test K64_mp.m == 2
+        @test K64_mp.wasbreakdown
+        @test opnorm(X64_mp' * X64_mp - I) < 1.0e-12
+        w64_mp = expv(inv(s64), A64_mp, b64_mp; m = 3, tol = 0, ishermitian = isherm, reorth = true)
+        @test w64_mp ≈ w64_mp_ref rtol = 1.0e-11
+    end
+
+    # Preserve genuine representable subnormal residuals (e.g. β = floatmin / 2)
+    for T_sub in (Float32, Float64, ComplexF32, ComplexF64)
+        R_sub = real(T_sub)
+        f_sub = floatmin(R_sub)
+        A_sub = Diagonal(T_sub[f_sub, 2 * f_sub])
+        b_sub = ones(T_sub, 2)
+        rtol_sub = R_sub == Float32 ? 1.0f-5 : 1.0e-12
+        for isherm in (true, false)
+            K_sub = arnoldi(A_sub, b_sub; m = 2, tol = 0, ishermitian = isherm, reorth = true)
+            V_sub = getV(K_sub)
+            X_sub = V_sub[:, 1:K_sub.m]
+            @test K_sub.m == 2
+            @test opnorm(X_sub' * X_sub - I) < rtol_sub
+            w_sub = expv(inv(f_sub), A_sub, b_sub; m = 2, tol = 0, ishermitian = isherm, reorth = true)
+            @test w_sub ≈ T_sub[exp(one(R_sub)), exp(R_sub(2))] rtol = rtol_sub
+        end
+    end
+
+    # Subnormal residual path on GPU-like arrays (JLArrays disallows scalar indexing)
+    f_jl = floatmin(Float32)
+    A_jl = JLArray(Matrix(Diagonal(Float32[f_jl, 2 * f_jl])))
+    b_jl = JLArray(ones(Float32, 2))
+    for isherm in (true, false)
+        w_jl = expv(inv(f_jl), A_jl, b_jl; m = 2, tol = 0, ishermitian = isherm, reorth = true)
+        @test w_jl isa JLArray
+        @test Array(w_jl) ≈ Float32[exp(1.0f0), exp(2.0f0)] rtol = 1.0f-5
+    end
 end
 
 @testset "PhivCache reuse (issue: cache reallocated every call)" begin
