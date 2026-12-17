@@ -1191,6 +1191,66 @@ end
     end
 end
 
+@testset "Reorthogonalization at the limits of the exponent range" begin
+    for (T, k, c, l) in ((Float32, 30, 88, 80), (Float64, 100, 700, 600))
+        q = nextfloat(zero(T))
+        t = T(2)^k
+        for herm in (true, false)
+            # Roundoff in the first projection can hide the loss of q / 3 in A*x.
+            b = [ones(T, 9); zero(T)]
+            A = diagm([fill(-T(1.125) / t, 9); T(c) / t])
+            A[end, 1:9] .= A[1:9, end] .= q
+            # The invariant plane is spanned by b / 3 and the last coordinate.
+            g = 3 * Float64(q) * t
+            d = hypot((c + 1.125) / 2, g)
+            ref = 3g * exp((c - 1.125) / 2) * sinh(d) / d
+            for scale in (1, 2)
+                K = arnoldi(scale * A, b; m = 2, ishermitian = herm, reorth = true, tol = 0)
+                @test K.m == 2
+                @test K.H[2, 1] == (3 * scale) * q
+                @test expv(t / scale, K)[end] ≈ ref rtol = 100eps(T)
+            end
+
+            # Large terms cancel. The first scaling attempt overflows those terms.
+            z = T(2)^l
+            a = inv(t)
+            B = sparse(
+                T[
+                    -z z -a 0 q
+                    z -z 0 -a q
+                    -a 0 0 0 q
+                    0 -a 0 0 q
+                    q q q q c / t
+                ]
+            )
+            b4 = T[1, 1, 1, 1, 0]
+            K = arnoldi(B, b4; m = 2, ishermitian = herm, reorth = true, tol = 0)
+            @test K.m == 2
+            @test K.H[2, 1] == 2q
+            @test getV(K)[:, 1] == b4 / 2
+
+            # A large parallel component leaves only a few safe powers of two.
+            for (n, spare) in ((4, 0), (16, 1))
+                u = [ones(T, n); zero(T)]
+                s = ldexp(one(T), exponent(floatmax(T)) - 4 - spare)
+                C = diagm(-s * u)
+                C[end, 1:n] .= C[1:n, end] .= q
+                K = arnoldi(C, u; m = 2, ishermitian = herm, reorth = true, tol = 0)
+                @test K.H[2, 1] == sqrt(T(n)) * q
+            end
+
+            # Two residual entries of q / 2 have norm q / sqrt(2), which rounds to q.
+            s = ldexp(one(T), exponent(floatmax(T)) - 5)
+            v = T[1, 1, 1, 1, 0, 0]
+            D = diagm(-s * v)
+            D[5:6, 1] .= D[1, 5:6] .= q
+            K = arnoldi(D, v; m = 2, ishermitian = herm, reorth = true, tol = 0)
+            @test K.m == 2
+            @test K.H[2, 1] == q
+        end
+    end
+end
+
 @testset "PhivCache reuse (issue: cache reallocated every call)" begin
     Random.seed!(0)
     n, m, k = 40, 10, 3
