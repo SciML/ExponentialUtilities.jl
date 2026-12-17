@@ -930,6 +930,39 @@ end
         @test all(isfinite, w_id)
         @test w_id ≈ exp(0.25f0 * A_id[1, 1]) * b_id
     end
+
+    # Preserve genuine orthogonal residuals even when norm(A * x) >> norm(y)
+    s_big = 2.0f0^47
+    A_big = Float32[-s_big 1; 1 38 * s_big]
+    b_big = Float32[1, 0]
+    w_big_ref = exp(inv(Float64(s_big)) * Float64.(A_big)) * Float64.(b_big)
+    for isherm in (true, false)
+        w_big = expv(inv(s_big), A_big, b_big; ishermitian = isherm, reorth = true)
+        @test w_big ≈ Float32.(w_big_ref) rtol = 1.0f-5
+    end
+
+    # Identity matrices with tol = 0 must not fail in SymTridiagonal eigen!
+    for (T_id, b_id) in ((Float32, Float32[1, 5, 7]), (Float64, [1.0, 6.0, 9.0]))
+        A_eye = Diagonal(ones(T_id, 3))
+        w_eye = expv(T_id(0.25), A_eye, b_id; tol = 0, reorth = true)
+        @test all(isfinite, w_eye)
+        @test w_eye ≈ exp(T_id(0.25)) * b_id
+    end
+
+    # Near-floatmin operators collapse subnormal residuals cleanly
+    for T_fm in (Float32, Float64)
+        A_fm = Diagonal(fill(floatmin(T_fm), 3))
+        b_fm = ones(T_fm, 3)
+        for isherm in (true, false)
+            K_fm = arnoldi(A_fm, b_fm; tol = 0, ishermitian = isherm, reorth = true)
+            V_fm = getV(K_fm)
+            X_fm = V_fm[:, 1:K_fm.m]
+            @test K_fm.wasbreakdown
+            @test all(isfinite, V_fm)
+            @test norm(X_fm' * X_fm - I) < 100eps(T_fm)
+            @test norm(A_fm * X_fm - V_fm * getH(K_fm)) / norm(A_fm) < 100eps(T_fm)
+        end
+    end
 end
 
 @testset "PhivCache reuse (issue: cache reallocated every call)" begin

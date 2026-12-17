@@ -167,6 +167,19 @@ function expv(
     w = Vector{promote_type(Tt, T)}(undef, n)
     return expv!(w, t, Ks; expmethod, kwargs...)
 end
+function _hermitian_eigen!(Hcopy::AbstractMatrix{U}) where {U}
+    if U <: Real
+        try
+            return eigen!(SymTridiagonal(real(Hcopy)))
+        catch e
+            e isa LinearAlgebra.LAPACKException || rethrow()
+            return eigen!(Hermitian(Hcopy))
+        end
+    else
+        return eigen!(Hermitian(Hcopy))
+    end
+end
+
 """
     expv!(w,t,Ks[;cache]) -> w
 
@@ -225,7 +238,7 @@ function expv!(
     Vm = @view(V[:, 1:m])
     if U <: BlasFloat && ishermitian(Hcopy)
         # Optimize the case for symtridiagonal H
-        F = eigen!(U <: Real ? SymTridiagonal(real(Hcopy)) : Hermitian(Hcopy))
+        F = _hermitian_eigen!(Hcopy)
         expHe = F.vectors * (exp.(lmul!(t, F.values)) .* conj.(@view(F.vectors[1, :])))
         return lmul!(beta, mul!(w, Vm, expHe)) # exp(A) ≈ norm(b) * V * exp(H)e
     else
@@ -274,7 +287,7 @@ function expv!(
     copyto!(Hcopy, @view(H[1:m, :]))
     if U <: BlasFloat && ishermitian(Hcopy)
         # Optimize the case for symtridiagonal H
-        F = eigen!(U <: Real ? SymTridiagonal(real(Hcopy)) : Hermitian(Hcopy))
+        F = _hermitian_eigen!(Hcopy)
         expHe = F.vectors * (exp.(t * F.values) .* conj.(@view(F.vectors[1, :])))
     elseif cache isa ExpvCache && expmethod isa ExpMethodHigham2005Base &&
             eltype(Hcopy) <: BlasFloat && promote_type(typeof(t), eltype(Hcopy)) === eltype(Hcopy)
@@ -318,7 +331,7 @@ function ExponentialUtilities.expv!(
     copyto!(cache, @view(H[1:m, :]))
     if ishermitian(cache)
         # Optimize the case for symtridiagonal H
-        F = eigen!(U <: Real ? SymTridiagonal(real(cache)) : Hermitian(cache))
+        F = _hermitian_eigen!(cache)
         # Use lmul! to avoid allocation (modifies F.values in place)
         expHe = F.vectors * (exp.(lmul!(t, F.values)) .* conj.(@view(F.vectors[1, :])))
     else
@@ -353,7 +366,7 @@ function ExponentialUtilities.expv!(
     copyto!(cache, @view(H[1:m, :]))
     if ishermitian(cache)
         # Optimize the case for symtridiagonal H
-        F = eigen!(U <: Real ? SymTridiagonal(real(cache)) : Hermitian(cache))
+        F = _hermitian_eigen!(cache)
         # Must allocate here: F.values is Real, t is Complex
         expHe = F.vectors * (exp.(t * F.values) .* conj.(@view(F.vectors[1, :])))
     else

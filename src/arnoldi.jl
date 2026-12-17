@@ -295,18 +295,49 @@ end
 ##############################
 # Arnoldi
 ##############################
+# OpenBLAS `snrm2`/`dnrm2` can underflow squared entries below ~sqrt(floatmin(R)),
+# returning an inaccurate norm. Rescaling by an exact power of two (`2^(3*emin/4)`)
+# keeps normal vectors away from the underflow zone with zero rounding error, zero
+# allocations, and full GPU compatibility.
+@inline function _needs_norm_rescale(β, n::Int)
+    R = typeof(β)
+    return !iszero(β) && β < oftype(β, 16) * sqrt(oftype(β, n) * floatmin(R))
+end
+
+@inline function _safe_norm(y::AbstractVector{T}) where {T}
+    β = norm(y)
+    if T <: BlasFloat && _needs_norm_rescale(β, length(y))
+        R = typeof(β)
+        scale_exp = (-exponent(floatmin(R)) * 3) ÷ 4
+        s = ldexp(one(R), scale_exp)
+        invs = ldexp(one(R), -scale_exp)
+        lmul!(s, y)
+        β_scaled = norm(y)
+        lmul!(invs, y)
+        β = β_scaled * invs
+    end
+    return β
+end
+
+@inline function _normalize_safe!(y::AbstractVector{T}, β) where {T}
+    if T <: BlasFloat && _needs_norm_rescale(β, length(y))
+        R = typeof(β)
+        scale_exp = (-exponent(floatmin(R)) * 3) ÷ 4
+        s = ldexp(one(R), scale_exp)
+        lmul!(s, y)
+        β_scaled = norm(y)
+        @. y /= β_scaled
+        return nothing
+    end
+    @. y /= β
+    return nothing
+end
+
 """
     arnoldi_step!(j, iop, A, V, H, n = -1, p = -1; reorth = false)
 
 Take the `j`'th step of the Arnoldi iteration.
 """
-@inline function _is_reorth_collapse(β, norm_Av, n::Int)
-    R = typeof(β)
-    ε = eps(R)
-    β <= ε * ε * norm_Av && return true
-    return β <= ε * norm_Av && β <= oftype(β, 16) * sqrt(oftype(β, n) * floatmin(R))
-end
-
 function arnoldi_step!(
         j::Integer, iop::Integer, A::AT,
         V::AbstractMatrix{T}, H::AbstractMatrix{U},
@@ -315,7 +346,6 @@ function arnoldi_step!(
     ) where {AT, T, U}
     x, y = @view(V[:, j]), @view(V[:, j + 1])
     applyA!(y, A, x, V, j, n, p)
-    norm_Av = reorth ? norm(y) : zero(real(T))
 
     # NOTE: H should always be Array
     # on CUDA, we prefer to perform dot
@@ -325,36 +355,42 @@ function arnoldi_step!(
         α = H[i, j] = coeff(U, dot(@view(V[:, i]), y))
         axpy!(-α, @view(V[:, i]), y)
     end
-    β = norm(y)
+    β = reorth ? _safe_norm(y) : norm(y)
     if reorth && !iszero(β)
-        η = oftype(β, 0.7071067811865476)
-        collapsed = true
-        for _ in 1:4
-            β_prev = β
-            @inbounds for i in max(1, j - iop + 1):j
-                α = coeff(U, dot(@view(V[:, i]), y))
-                H[i, j] += α
-                axpy!(-α, @view(V[:, i]), y)
-            end
-            β = norm(y)
-            if iszero(β) || _is_reorth_collapse(β, norm_Av, length(y))
-                fill!(y, zero(T))
-                β = zero(β)
-                collapsed = false
-                break
-            elseif β >= η * β_prev
-                collapsed = false
-                break
-            end
-        end
-        if collapsed
+        R = typeof(β)
+        if β < floatmin(R)
             fill!(y, zero(T))
             β = zero(β)
+        else
+            η = oftype(β, 0.7071067811865476)
+            collapsed = true
+            for _ in 1:4
+                β_prev = β
+                @inbounds for i in max(1, j - iop + 1):j
+                    α = coeff(U, dot(@view(V[:, i]), y))
+                    H[i, j] += α
+                    axpy!(-α, @view(V[:, i]), y)
+                end
+                β = _safe_norm(y)
+                if iszero(β) || β < floatmin(R)
+                    fill!(y, zero(T))
+                    β = zero(β)
+                    collapsed = false
+                    break
+                elseif β >= η * β_prev
+                    collapsed = false
+                    break
+                end
+            end
+            if collapsed
+                fill!(y, zero(T))
+                β = zero(β)
+            end
         end
     end
     H[j + 1, j] = β
     iszero(β) && return β
-    @. y /= β
+    reorth ? _normalize_safe!(y, β) : (@. y /= β)
     return β
 end
 
@@ -457,42 +493,47 @@ function lanczos_step!(
     ) where {B, T, U}
     x, y = @view(V[:, j]), @view(V[:, j + 1])
     applyA!(y, A, x, V, j, n, p)
-    norm_Av = reorth ? norm(y) : zero(real(T))
     α = u[j] = coeff(U, dot(x, y))
     axpy!(-α, x, y)
     j > 1 && axpy!(-v[j - 1], @view(V[:, j - 1]), y)
-    β = norm(y)
+    β = reorth ? _safe_norm(y) : norm(y)
     if reorth && !iszero(β)
-        η = oftype(β, 0.7071067811865476)
-        collapsed = true
-        for _ in 1:4
-            β_prev = β
-            @inbounds for i in 1:j
-                c = dot(@view(V[:, i]), y)
-                if i == j
-                    u[j] += coeff(U, c)
-                end
-                axpy!(-c, @view(V[:, i]), y)
-            end
-            β = norm(y)
-            if iszero(β) || _is_reorth_collapse(β, norm_Av, length(y))
-                fill!(y, zero(T))
-                β = zero(β)
-                collapsed = false
-                break
-            elseif β >= η * β_prev
-                collapsed = false
-                break
-            end
-        end
-        if collapsed
+        R = typeof(β)
+        if β < floatmin(R)
             fill!(y, zero(T))
             β = zero(β)
+        else
+            η = oftype(β, 0.7071067811865476)
+            collapsed = true
+            for _ in 1:4
+                β_prev = β
+                @inbounds for i in 1:j
+                    c = dot(@view(V[:, i]), y)
+                    if i == j
+                        u[j] += coeff(U, c)
+                    end
+                    axpy!(-c, @view(V[:, i]), y)
+                end
+                β = _safe_norm(y)
+                if iszero(β) || β < floatmin(R)
+                    fill!(y, zero(T))
+                    β = zero(β)
+                    collapsed = false
+                    break
+                elseif β >= η * β_prev
+                    collapsed = false
+                    break
+                end
+            end
+            if collapsed
+                fill!(y, zero(T))
+                β = zero(β)
+            end
         end
     end
     v[j] = β
     iszero(β) && return β
-    @. y /= β
+    reorth ? _normalize_safe!(y, β) : (@. y /= β)
     return β
 end
 
