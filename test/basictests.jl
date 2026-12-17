@@ -941,12 +941,17 @@ end
         @test w_big ≈ Float32.(w_big_ref) rtol = 1.0f-5
     end
 
-    # Identity matrices with tol = 0 must not fail in SymTridiagonal eigen!
+    # Identity matrices with tol = 0 and SymTridiagonal LAPACK fallback
     for (T_id, b_id) in ((Float32, Float32[1, 5, 7]), (Float64, [1.0, 6.0, 9.0]))
         A_eye = Diagonal(ones(T_id, 3))
         w_eye = expv(T_id(0.25), A_eye, b_id; tol = 0, reorth = true)
         @test all(isfinite, w_eye)
         @test w_eye ≈ exp(T_id(0.25)) * b_id
+    end
+    for (T_eig, x_eig) in ((Float32, 2.0f0^-26), (Float64, 2.0^-55))
+        M_eig = T_eig[1 x_eig 0; x_eig 1 x_eig; 0 x_eig 1]
+        F_eig = ExponentialUtilities._hermitian_eigen!(copy(M_eig))
+        @test norm(F_eig.vectors * Diagonal(F_eig.values) * F_eig.vectors' - M_eig) < 100eps(T_eig)
     end
 
     # Near-floatmin operators collapse subnormal residuals cleanly
@@ -1089,6 +1094,31 @@ end
             @test w_bf[3] ≈ ref_bf3 rtol = 1.0e-15
         end
 
+        # Genuine 65-pass BigFloat scale separation
+        A_bf6 = diagm([fill(-3 * s_bf, 6); 625 * s_bf])
+        A_bf6[1:6, end] .= 1
+        A_bf6[end, 1:6] .= 1
+        b_bf6 = [ones(BigFloat, 6); zero(BigFloat)]
+        for isherm in (true, false)
+            K_bf6 = arnoldi(A_bf6, b_bf6; m = 2, tol = 0, ishermitian = isherm, reorth = true)
+            @test K_bf6.m == 2
+            @test K_bf6.H[2, 1] ≈ sqrt(BigFloat(6))
+        end
+
+        # Complex BigFloat extreme scale separation (preserve small imaginary perturbation)
+        A_cbf = diagm(fill(-3 * s_bf, 6))
+        A_cbf[1, 1] = A_cbf[2, 2] = 0
+        A_cbf[1, 2] = A_cbf[2, 1] = -3 * s_bf
+        b_cbf = ones(Complex{BigFloat}, 6)
+        b_cbf[1] += im / s_bf
+        t_cbf = log(s_bf) / (3 * s_bf)
+        for isherm in (true, false), tol_cbf in (0, 1.0e-7)
+            K_cbf = arnoldi(A_cbf, b_cbf; m = 2, ishermitian = isherm, reorth = true, tol = tol_cbf)
+            @test K_cbf.m == 2
+            @test K_cbf.H[2, 1] ≈ sqrt(BigFloat(3))
+            @test imag.(expv(t_cbf, K_cbf)[1:2]) ≈ [BigFloat(0.5), BigFloat(-0.5)] rtol = 1.0e-12
+        end
+
         A_bf_id = Diagonal(ones(BigFloat, 2))
         b_bf_id = ones(BigFloat, 2)
         for isherm in (true, false)
@@ -1119,6 +1149,39 @@ end
             @test K_uid.wasbreakdown
             @test iszero(K_uid.H[2, 1])
         end
+    end
+
+    # Mixed-scale operator with hidden representable subnormal orthogonal component
+    for T_ms in (Float32, Float64)
+        q_ms = nextfloat(zero(T_ms))
+        t_ms = T_ms(2)^(T_ms == Float32 ? 40 : 100)
+        c_ms = T_ms(T_ms == Float32 ? 80 : 700)
+        b_ms = T_ms[1, 1, 1, 1, 0]
+        A_ms = diagm(T_ms[-1, -1, -1, -1, c_ms] / t_ms)
+        A_ms[5, 1:4] .= q_ms
+        A_ms[1:4, 5] .= q_ms
+        ref_ms = T_ms == Float32 ? 4.2156447f0 : 3.6246287336069626e8
+        rtol_ms = T_ms == Float32 ? 1.0f-4 : 1.0e-11
+        for isherm in (true, false), scale_ms in T_ms[1, 2]
+            K_ms = arnoldi(scale_ms * A_ms, b_ms; ishermitian = isherm, tol = 0, reorth = true)
+            @test K_ms.m == 2
+            @test K_ms.wasbreakdown
+            @test K_ms.H[2, 1] ≈ scale_ms * 2 * q_ms rtol = rtol_ms
+            @test expv(t_ms / scale_ms, K_ms)[5] ≈ ref_ms rtol = rtol_ms
+        end
+    end
+
+    # ForwardDiff nonfinite / overflowed partials terminate cleanly
+    v_dnan = ForwardDiff.Dual(0.0, NaN)
+    A_dnan = [one(v_dnan) v_dnan; v_dnan one(v_dnan)]
+    b_dnan = [1.0, 0.0]
+    A_dovf = fill(ForwardDiff.Dual(1.0, floatmax(Float64)), 4, 4)
+    b_dovf = ones(4)
+    for isherm in (true, false)
+        K_dnan = arnoldi(A_dnan, b_dnan; m = 1, ishermitian = isherm, reorth = true)
+        @test !all(isfinite, getV(K_dnan)) || !all(isfinite, getH(K_dnan)) || K_dnan.m == 1
+        K_dovf = arnoldi(A_dovf, b_dovf; m = 1, ishermitian = isherm, reorth = true)
+        @test K_dovf.m == 1
     end
 
     # NaN termination guard
