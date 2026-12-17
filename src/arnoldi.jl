@@ -300,6 +300,13 @@ end
 
 Take the `j`'th step of the Arnoldi iteration.
 """
+@inline function _is_reorth_collapse(β, norm_Av, n::Int)
+    R = typeof(β)
+    ε = eps(R)
+    β <= ε * ε * norm_Av && return true
+    return β <= ε * norm_Av && β <= oftype(β, 16) * sqrt(oftype(β, n) * floatmin(R))
+end
+
 function arnoldi_step!(
         j::Integer, iop::Integer, A::AT,
         V::AbstractMatrix{T}, H::AbstractMatrix{U},
@@ -308,6 +315,7 @@ function arnoldi_step!(
     ) where {AT, T, U}
     x, y = @view(V[:, j]), @view(V[:, j + 1])
     applyA!(y, A, x, V, j, n, p)
+    norm_Av = reorth ? norm(y) : zero(real(T))
 
     # NOTE: H should always be Array
     # on CUDA, we prefer to perform dot
@@ -329,7 +337,12 @@ function arnoldi_step!(
                 axpy!(-α, @view(V[:, i]), y)
             end
             β = norm(y)
-            if iszero(β) || β >= η * β_prev
+            if iszero(β) || _is_reorth_collapse(β, norm_Av, length(y))
+                fill!(y, zero(T))
+                β = zero(β)
+                collapsed = false
+                break
+            elseif β >= η * β_prev
                 collapsed = false
                 break
             end
@@ -444,6 +457,7 @@ function lanczos_step!(
     ) where {B, T, U}
     x, y = @view(V[:, j]), @view(V[:, j + 1])
     applyA!(y, A, x, V, j, n, p)
+    norm_Av = reorth ? norm(y) : zero(real(T))
     α = u[j] = coeff(U, dot(x, y))
     axpy!(-α, x, y)
     j > 1 && axpy!(-v[j - 1], @view(V[:, j - 1]), y)
@@ -461,7 +475,12 @@ function lanczos_step!(
                 axpy!(-c, @view(V[:, i]), y)
             end
             β = norm(y)
-            if iszero(β) || β >= η * β_prev
+            if iszero(β) || _is_reorth_collapse(β, norm_Av, length(y))
+                fill!(y, zero(T))
+                β = zero(β)
+                collapsed = false
+                break
+            elseif β >= η * β_prev
                 collapsed = false
                 break
             end

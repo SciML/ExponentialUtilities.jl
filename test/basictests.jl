@@ -838,7 +838,7 @@ end
     @test phiv(0.1, An, bn, 2; m = 5, reorth = true) ≈
         phiv(0.1, An, bn, 2; m = 5, reorth = false)
 
-    # Two-pass Lanczos reorthogonalization on clustered/ill-conditioned Float32 and ComplexF32 spectra
+    # Adaptive DGKS Lanczos reorthogonalization on clustered/ill-conditioned Float32 and ComplexF32 spectra
     A_clust = Diagonal(Float32[1.0e6; 1 .+ (1:5) .* eps(Float32) .* 16])
     for b_clust in (Float32.(1:6), ComplexF32.(1:6, 6:-1:1))
         Kc = arnoldi(A_clust, b_clust; m = 5, reorth = true)
@@ -910,6 +910,25 @@ end
         @test all(isfinite, getH(K_ext))
         @test norm(X_ext' * X_ext - I) < 100eps(Float64)
         @test norm(A_ext * X_ext - V_ext * getH(K_ext)) / norm(A_ext) < 100eps(Float64)
+    end
+
+    # Scaled-identity invariant-subspace collapse with tol = 0 in Float32 / ComplexF32
+    for (A_id, b_id, isherm) in (
+            (Diagonal(fill(16.0f0, 27)), randn(Xoshiro(15), Float32, 27), true),
+            (Diagonal(fill(ComplexF32(16), 17)), randn(Xoshiro(56), ComplexF32, 17), true),
+            (Diagonal(fill(1.0f0, 25)), randn(Xoshiro(92), Float32, 25), false),
+        )
+        K_id = arnoldi(A_id, b_id; tol = 0, ishermitian = isherm, reorth = true)
+        V_id = getV(K_id)
+        X_id = V_id[:, 1:K_id.m]
+        @test K_id.wasbreakdown
+        @test all(isfinite, V_id)
+        @test all(isfinite, getH(K_id))
+        @test norm(X_id' * X_id - I) < 100eps(Float32)
+        @test norm(A_id * X_id - V_id * getH(K_id)) / norm(A_id) < 100eps(Float32)
+        w_id = expv(0.25f0, A_id, b_id; tol = 0, ishermitian = isherm, reorth = true)
+        @test all(isfinite, w_id)
+        @test w_id ≈ exp(0.25f0 * A_id[1, 1]) * b_id
     end
 end
 
