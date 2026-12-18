@@ -379,7 +379,10 @@ function _retry_scaled_product!(y, A::_ReorthMatrix{T}, x, β::R) where {T, R}
             lmul!(ldexp(one(R), -shift), x)
         end
         β_try = norm(y)
-        isfinite(β_try) && return β_try, shift
+        # A finite norm next to floatmax can still overflow when divided by
+        # dot(x, x) or when scaling the previous Lanczos coefficient. Preserve
+        # small shifts when the product has room for projection roundoff.
+        β_try <= (one(R) - sqrt(eps(R))) * floatmax(R) && return β_try, shift
         shift ÷= 2
     end
     mul!(y, A, x)

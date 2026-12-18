@@ -1228,6 +1228,28 @@ end
     end
 end
 
+@testset "Scaled projections retain finite coefficients" begin
+    for (T, k, n) in ((Float32, 70, 5), (Float64, 516, 3)), herm in (true, false)
+        # Scaling the product to floatmax can make the projection itself overflow.
+        s = prevfloat(T(2)^k)
+        A = Diagonal(fill(s, n))
+        b = ones(T, n)
+        K = arnoldi(A, b; m = 2, ishermitian = herm, reorth = true)
+        @test all(isfinite, getH(K))
+        @test all(isfinite, getV(K))
+        @test expv(inv(s), K) ≈ exp(one(T)) * b
+    end
+
+    # The previous Lanczos coefficient must also be representable after scaling.
+    s = prevfloat(2.0^600)
+    b = [1.0, 1.0 + 2.0^(-35)]
+    A = Diagonal([s, -s])
+    K = arnoldi(A, b; m = 2, reorth = true)
+    @test all(isfinite, getH(K))
+    @test all(isfinite, getV(K))
+    @test phiv(inv(s), K, 1; correct = true)[:, 1] ≈ exp.([1.0, -1.0]) .* b
+end
+
 @testset "Reorthogonalization at the limits of the exponent range" begin
     for (T, k, c, l) in ((Float32, 30, 88, 80), (Float64, 100, 700, 600))
         q = nextfloat(zero(T))
@@ -1267,9 +1289,9 @@ end
             @test getV(K)[:, 1] == b4 / 2
 
             # A large parallel component leaves only a few safe powers of two.
-            for (n, spare) in ((4, 0), (16, 1))
+            for (n, spare) in ((4, 1), (4, 4), (16, 5))
                 u = [ones(T, n); zero(T)]
-                s = ldexp(one(T), exponent(floatmax(T)) - 4 - spare)
+                s = ldexp(one(T), exponent(floatmax(T)) - spare)
                 C = diagm(-s * u)
                 C[end, 1:n] .= C[1:n, end] .= q
                 K = arnoldi(C, u; m = 2, ishermitian = herm, reorth = true, tol = 0)
