@@ -126,7 +126,8 @@ Perform Arnoldi iterations to obtain the Krylov subspace ``K_m(A, b)``.
 # Arguments
 
   - `A`: a square matrix or a matrix-free operator satisfying the
-    Matrix-Free Operator Interface page in the manual.
+    Matrix-Free Operator Interface page in the manual. With `reorth = true`,
+    matrix-free products use the original basis vector even on breakdown.
   - `b`: starting vector.
 
 # Keywords
@@ -300,10 +301,7 @@ const _ReorthFloat = Union{
     Float16, Float32, Float64, ComplexF16, ComplexF32, ComplexF64,
 }
 
-# Exact power-of-two rescaling keeps `applyA!`, `dot`, `axpy!`, `norm`, and
-# normalization away from subnormal underflow (and OpenBLAS `snrm2`/`dnrm2`
-# underflow inaccuracy below ~sqrt(floatmin)) with zero rounding error, zero
-# allocations, and full GPU compatibility.
+# Rescale tiny residuals by powers of two before projection and normalization.
 @inline _reorth_scale_exp(::Type{Float64}) = 508
 @inline _reorth_scale_exp(::Type{Float32}) = 60
 @inline _reorth_scale_exp(::Type{Float16}) = 12
@@ -351,21 +349,10 @@ end
 @inline function _min_nonzero_abs(y::AbstractVector{T}) where {T}
     R = real(T)
     m = zero(R)
-    for val in y
-        if T <: Complex
-            ar = abs(real(val))
-            if !iszero(ar) && (iszero(m) || ar < m)
-                m = ar
-            end
-            ai = abs(imag(val))
-            if !iszero(ai) && (iszero(m) || ai < m)
-                m = ai
-            end
-        else
-            a = abs(val)
-            if !iszero(a) && (iszero(m) || a < m)
-                m = a
-            end
+    for val in y, part in reim(val)
+        a = abs(part)
+        if !iszero(a) && (iszero(m) || a < m)
+            m = a
         end
     end
     return m
@@ -373,9 +360,13 @@ end
 
 @inline _tiny_residual(β, n) = iszero(β) || _needs_norm_rescale(β, n)
 
-# A scaled input can recover components that rounded to zero in the product.
-# Cancellation can hide overflowing intermediates, so back off on nonfinite output.
-function _retry_scaled_product!(y, A, x, V, j, n, p, β::R) where {R}
+# A matrix-free mul! may use a narrower workspace than the Krylov basis.
+# Only retry products with explicit storage matching the basis precision.
+const _ReorthMatrix{T} = Union{
+    Matrix{T}, Diagonal{T, Vector{T}}, SparseMatrixCSC{T}, GPUArraysCore.AbstractGPUArray{T, 2},
+}
+
+function _retry_scaled_product!(y, A::_ReorthMatrix{T}, x, β::R) where {T, R}
     shift = norm(x) <= oftype(β, 2) ? _reorth_scale_exp(R) : 0
     if !iszero(β)
         shift = min(shift, exponent(floatmax(R)) - exponent(β))
@@ -383,7 +374,7 @@ function _retry_scaled_product!(y, A, x, V, j, n, p, β::R) where {R}
     while shift > 0
         lmul!(ldexp(one(R), shift), x)
         try
-            applyA!(y, A, x, V, j, n, p)
+            mul!(y, A, x)
         finally
             lmul!(ldexp(one(R), -shift), x)
         end
@@ -391,7 +382,7 @@ function _retry_scaled_product!(y, A, x, V, j, n, p, β::R) where {R}
         isfinite(β_try) && return β_try, shift
         shift ÷= 2
     end
-    applyA!(y, A, x, V, j, n, p)
+    mul!(y, A, x)
     return β, 0
 end
 
@@ -463,14 +454,14 @@ function _reorth_step!(j, iop, A, V::AbstractMatrix{T}, coefficients, n, p) wher
     x, y = @view(V[:, j]), @view(V[:, j + 1])
     applyA!(y, A, x, V, j, n, p)
     β0 = norm(y)
-    if T <: _ReorthFloat && isfinite(β0)
+    if T <: _ReorthFloat && A isa _ReorthMatrix{T} && isfinite(β0)
         if !_tiny_residual(β0, length(y))
             # The first projection can leave roundoff much larger than the true
             # residual. Decide whether to retry only after all DGKS passes.
             β = _project_reorth!(j, iop, V, coefficients, x, y, β0, 0)
             _tiny_residual(β, length(y)) || return β
         end
-        β0, shift = _retry_scaled_product!(y, A, x, V, j, n, p, β0)
+        β0, shift = _retry_scaled_product!(y, A, x, β0)
     else
         shift = 0
     end
@@ -565,9 +556,10 @@ Populate an existing [`KrylovSubspace`](@ref) without allocating its basis.
   - `tol`: happy-breakdown threshold, default `1e-7`.
   - `m`: requested Krylov dimension, bounded by `Ks.maxiter` unless the cache
     is resized.
-  - `ishermitian`: select [`lanczos!`](@ref) for Hermitian operators; defaults to
-    `false` for augmented operator tuples and `LinearAlgebra.ishermitian(A)`
-    otherwise.
+  - `ishermitian`: select [`lanczos!`](@ref) for Hermitian operators. Defaults to
+    `LinearAlgebra.ishermitian(A)`. For augmented tuples the default tests
+    `first(A)` unless `reorth = true`, in which case it selects Arnoldi.
+    Set `ishermitian = false` if the full augmented operator is non-Hermitian.
   - `iop`: incomplete-orthogonalization length; `0` performs full Arnoldi.
   - `init`, `t`, `mu`, `l`: advanced controls for continuing or augmented
     Krylov constructions.
@@ -575,7 +567,9 @@ Populate an existing [`KrylovSubspace`](@ref) without allocating its basis.
     window (or full reorthogonalization when dispatching to [`lanczos!`](@ref))
     before normalization, repeating passes when the residual norm drops
     significantly and treating subspace collapse as happy breakdown; defaults
-    to `false`.
+    to `false`. Matrix-free operators receive only the ordinary basis vector.
+    Reorthogonalization cannot recover components lost to underflow in their
+    `mul!` implementation.
 
 # Returns
 
@@ -593,11 +587,12 @@ arnoldi!(Ks, A, b; m = 2)
 function arnoldi!(
         Ks::KrylovSubspace{T1, U}, A::AT, b;
         tol::Real = 1.0e-7, m::Int = min(Ks.maxiter, size(A, 1)),
-        ishermitian::Bool = !(A isa Tuple) && LinearAlgebra.ishermitian(A),
+        reorth::Bool = false,
+        ishermitian::Bool = A isa Tuple ? !reorth && LinearAlgebra.ishermitian(first(A)) :
+            LinearAlgebra.ishermitian(A),
         opnorm = nothing, iop::Int = 0,
         init::Int = 0, t::Number = NaN, mu::Number = NaN,
-        l::Int = -1,
-        reorth::Bool = false
+        l::Int = -1
     ) where {T1 <: Number, U <: Number, AT}
     Ks.wasbreakdown = false
 
@@ -701,8 +696,8 @@ all previous basis vectors before normalization, repeating passes when the
 residual norm drops significantly and treating subspace collapse as happy
 breakdown (defaults to `false`).
 Call this only when `A` is Hermitian for the scalar product implemented by
-`mul!`. `reorth = true` is not supported for non-Hermitian augmented operator
-tuples.
+`mul!`. Lanczos reorthogonalization rejects all augmented operator tuples.
+Use [`arnoldi!`](@ref) with `reorth = true` for these operators.
 
 # Returns
 

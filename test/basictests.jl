@@ -744,6 +744,43 @@ end
     @test norm(A * V2 - getV(Ks) * getH(Ks)) < 100eps(Float64) * opnorm(A, 2) * sqrt(Ks.m)
 end
 
+struct CheckedIdentity end
+Base.size(::CheckedIdentity, ::Integer) = 2
+Base.eltype(::CheckedIdentity) = Float32
+function LinearAlgebra.mul!(y, ::CheckedIdentity, x)
+    workspace = Float32.(x)
+    all(isfinite, workspace) || throw(OverflowError("Float32 workspace"))
+    return copyto!(y, workspace)
+end
+
+@testset "Krylov operator contracts" begin
+    # Exact breakdown must not trigger a second product with a huge input.
+    b = [1.0, 0.0]
+    for herm in (false, true)
+        opts = (; ishermitian = herm, reorth = true)
+        @test expv(0.25, CheckedIdentity(), b; opts...) ≈ exp(0.25) * b
+        @test phiv(0.25, CheckedIdentity(), b, 1; opts...)[:, 2] ≈ (expm1(0.25) / 0.25) * b
+    end
+
+    # diag(A, 0) is Hermitian. Lanczos retains both off-diagonals even with iop = 1.
+    A = [0.0 1.0; 1.0 0.0]
+    augmented = (A, zeros(2, 1))
+    for opts in ((;), (; reorth = false), (; ishermitian = true))
+        K = KrylovSubspace{Float64}(2, 2, 1)
+        arnoldi!(
+            K, augmented, (b, zeros(1)); m = 2, l = 1, mu = 0.0, t = 0.0,
+            iop = 1, opts...
+        )
+        H = getH(K)[1:2, 1:2]
+        @test H == A
+        @test getV(K)[:, 1:2] * exp(H)[:, 1] ≈ [cosh(1.0), sinh(1.0), 0.0]
+    end
+    @test_throws ArgumentError lanczos!(
+        KrylovSubspace{Float64}(2, 2, 1), augmented, (b, zeros(1));
+        m = 2, l = 1, mu = 0.0, t = 0.0, reorth = true
+    )
+end
+
 @testset "Arnoldi and Lanczos reorthogonalization" begin
     # Single-step recurrence check that detects a missing H[i, j] += α update
     A_step = [
@@ -863,7 +900,7 @@ end
         ) < 20eps(real(T_step)) * norm(Ah_step * Vh_step[:, 1])
     end
 
-    # Augmented operators default to Arnoldi and reject explicit Lanczos reorth
+    # With reorthogonalization, augmented operators use Arnoldi and reject Lanczos.
     A_aug = Diagonal([1.0, 2.0])
     B_aug = reshape([0.0, 1.0], 2, 1)
     M_aug = [1.0 0.0 0.0; 0.0 2.0 1.0; 0.0 0.0 0.0]
@@ -1179,9 +1216,9 @@ end
     b_dovf = ones(4)
     for isherm in (true, false)
         K_dnan = arnoldi(A_dnan, b_dnan; m = 1, ishermitian = isherm, reorth = true)
-        @test !all(isfinite, getV(K_dnan)) || !all(isfinite, getH(K_dnan)) || K_dnan.m == 1
+        @test isnan(ForwardDiff.partials(getH(K_dnan)[1, 1])[1])
         K_dovf = arnoldi(A_dovf, b_dovf; m = 1, ishermitian = isherm, reorth = true)
-        @test K_dovf.m == 1
+        @test !isfinite(ForwardDiff.partials(getH(K_dovf)[1, 1])[1])
     end
 
     # NaN termination guard
