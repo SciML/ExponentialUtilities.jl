@@ -22,6 +22,13 @@ The same operator can be passed to `arnoldi`, `expv`, `phiv`,
 materializing a matrix. The starting vector must support `similar(b, T, dims)`
 for the basis storage requested by these methods.
 
+With `reorth = true`, Arnoldi and Lanczos pass ordinary basis vectors to
+matrix-free operators. Reorthogonalization cannot recover components that
+underflow inside `mul!`. Only dense `Matrix`, vector-backed `Diagonal`,
+`SparseMatrixCSC`, and GPU matrices with the same element type as the basis
+can retry a product with a scaled input. Wrappers such as `Hermitian` and
+`Symmetric` use the ordinary product, even when they wrap a dense matrix.
+
 ## Optional operations
 
 `LinearAlgebra.ishermitian(A)` selects the Lanczos path when it returns `true`.

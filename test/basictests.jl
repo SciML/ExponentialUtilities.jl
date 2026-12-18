@@ -723,6 +723,591 @@ end
     t = 0.1
     Q = phiv(t, A, ones(n), 10)
     @test Q[:, 2] ≈ (t * A) \ (exp(t * A) - I) * ones(n)
+
+    # Test reorthogonalisation with large, stiff, non-normal matrix
+    Random.seed!(0)
+    n = 20
+    m = 5
+    A = zeros(2n, 2n)
+    @views(A[1:n, (n + 1):2n]) .= 1.0e10 .* randn(n, n)
+    @views(A[(n + 1):2n, (n + 1):2n]) .= randn(n, n)
+    @views(A[1:n, 1:n]) .= randn(n, n)
+    b = randn(2n)
+    Ks = arnoldi(A, b; m = m, reorth = false)
+    V1 = getV(Ks)[:, 1:Ks.m]
+    Ks = arnoldi(A, b; m = m, reorth = true)
+    V2 = getV(Ks)[:, 1:Ks.m]
+    # first vectors are equal
+    @test V1[:, 1] ≈ V2[:, 1]
+    # non-reorth Arnoldi leads to poor orthogonalisation while reorth keeps this to near machine precision
+    @test norm(V1' * V1 - I) > 100eps(Float64) && norm(V2' * V2 - I) < 100eps(Float64)
+    @test norm(A * V2 - getV(Ks) * getH(Ks)) < 100eps(Float64) * opnorm(A, 2) * sqrt(Ks.m)
+end
+
+struct CheckedIdentity end
+Base.size(::CheckedIdentity, ::Integer) = 2
+Base.eltype(::CheckedIdentity) = Float32
+function LinearAlgebra.mul!(y, ::CheckedIdentity, x)
+    workspace = Float32.(x)
+    all(isfinite, workspace) || throw(OverflowError("Float32 workspace"))
+    return copyto!(y, workspace)
+end
+
+@testset "Krylov operator contracts" begin
+    # Exact breakdown must not trigger a second product with a huge input.
+    b = [1.0, 0.0]
+    for herm in (false, true)
+        opts = (; ishermitian = herm, reorth = true)
+        @test expv(0.25, CheckedIdentity(), b; opts...) ≈ exp(0.25) * b
+        @test phiv(0.25, CheckedIdentity(), b, 1; opts...)[:, 2] ≈ (expm1(0.25) / 0.25) * b
+    end
+
+    # diag(A, 0) is Hermitian. Lanczos retains both off-diagonals even with iop = 1.
+    A = [0.0 1.0; 1.0 0.0]
+    augmented = (A, zeros(2, 1))
+    for opts in ((;), (; reorth = false), (; ishermitian = true))
+        K = KrylovSubspace{Float64}(2, 2, 1)
+        arnoldi!(
+            K, augmented, (b, zeros(1)); m = 2, l = 1, mu = 0.0, t = 0.0,
+            iop = 1, opts...
+        )
+        H = getH(K)[1:2, 1:2]
+        @test H == A
+        @test getV(K)[:, 1:2] * exp(H)[:, 1] ≈ [cosh(1.0), sinh(1.0), 0.0]
+    end
+    @test_throws ArgumentError lanczos!(
+        KrylovSubspace{Float64}(2, 2, 1), augmented, (b, zeros(1));
+        m = 2, l = 1, mu = 0.0, t = 0.0, reorth = true
+    )
+end
+
+@testset "Arnoldi and Lanczos reorthogonalization" begin
+    # Single-step recurrence check that detects a missing H[i, j] += α update
+    A_step = [
+        0.0 1.0 0.0 0.0;
+        1.0 0.0 0.0 0.0;
+        0.0 1.0 1.0 0.0;
+        0.0 0.0 1.0 0.0
+    ]
+    V_step = zeros(4, 4)
+    V_step[1, 1] = 1.0
+    V_step[2, 2] = 1.0
+    V_step[1, 3] = 1 / sqrt(2)
+    V_step[3, 3] = 1 / sqrt(2)
+    H_step = zeros(4, 3)
+    ExponentialUtilities.arnoldi_step!(3, 3, A_step, V_step, H_step; reorth = true)
+    @test norm(A_step * V_step[:, 3] - V_step * H_step[:, 3]) <
+        20eps(Float64) * norm(A_step * V_step[:, 3])
+
+    # Exact zero residual / happy breakdown at tol = 0 (Arnoldi and Lanczos)
+    A_bd = Matrix{Float64}(I, 6, 6)
+    A_bd[1, 6] = 1
+    b_exact = [1.0; zeros(5)]
+    for reorth in (false, true)
+        Ks_bd = arnoldi(A_bd, b_exact; m = 2, tol = 0, reorth = reorth)
+        @test Ks_bd.m == 1
+        @test Ks_bd.wasbreakdown
+        @test all(isfinite, getV(Ks_bd))
+        @test all(isfinite, getH(Ks_bd))
+    end
+    w_exact = expv(0.1, A_bd, b_exact; m = 2, tol = 0, reorth = true)
+    @test all(isfinite, w_exact)
+    @test w_exact ≈ exp(0.1) * b_exact
+
+    b_bd = [ones(5); 0.0]
+    w_bd = expv(0.1, A_bd, b_bd; m = 2, tol = 0, reorth = true)
+    @test all(isfinite, w_bd)
+    @test w_bd ≈ exp(0.1 * A_bd) * b_bd
+
+    Ah_bd = Diagonal([1.0; 2.0:6.0])
+    Ksh_bd = arnoldi(Ah_bd, b_exact; m = 2, tol = 0, reorth = true)
+    @test Ksh_bd.m == 1
+    @test Ksh_bd.wasbreakdown
+    @test all(isfinite, getV(Ksh_bd))
+    @test all(isfinite, getH(Ksh_bd))
+    wh_exact = expv(0.1, Ah_bd, b_exact; m = 2, tol = 0, reorth = true)
+    @test all(isfinite, wh_exact)
+    @test wh_exact ≈ exp(0.1) * b_exact
+
+    # Real diagonal Hermitian / Lanczos reorthogonalization
+    A_diag = Diagonal([1.0e5; 1.0:39.0])
+    b_diag = ones(40)
+    m_diag = 15
+    Ks1 = arnoldi(A_diag, b_diag; m = m_diag, reorth = false)
+    V1 = getV(Ks1)[:, 1:m_diag]
+    @test norm(V1' * V1 - I) > 1.0
+
+    Ks2 = arnoldi(A_diag, b_diag; m = m_diag, reorth = true)
+    V2 = getV(Ks2)[:, 1:m_diag]
+    H2 = getH(Ks2)
+    @test norm(V2' * V2 - I) < 100eps(Float64)
+    @test norm(A_diag * V2 - getV(Ks2) * H2) < 100eps(Float64) * 1.0e5 * sqrt(m_diag)
+    @test ishermitian(H2[1:m_diag, 1:m_diag])
+    @test expv(1.0e-5, A_diag, b_diag; m = m_diag, reorth = true) ≈
+        exp(1.0e-5 * A_diag) * b_diag
+
+    Ks3 = arnoldi(A_diag, b_diag; m = m_diag, ishermitian = false, reorth = true)
+    V3 = getV(Ks3)[:, 1:m_diag]
+    @test norm(V3' * V3 - I) < 100eps(Float64)
+
+    # Complex Hermitian Lanczos reorthogonalization
+    Random.seed!(42)
+    Q_c = Matrix(qr(randn(ComplexF64, 40, 40)).Q)
+    Ac = Hermitian(Q_c * Diagonal([1.0e6; 1.0:39.0]) * Q_c')
+    bc = randn(ComplexF64, 40)
+    mc = 20
+    Ksc1 = arnoldi(Ac, bc; m = mc, reorth = false)
+    Vc1 = getV(Ksc1)[:, 1:mc]
+    @test norm(Vc1' * Vc1 - I) > 1.0
+
+    Ksc2 = arnoldi(Ac, bc; m = mc, reorth = true)
+    Vc2 = getV(Ksc2)[:, 1:mc]
+    @test norm(Vc2' * Vc2 - I) < 100eps(Float64)
+    @test norm(Ac * Vc2 - getV(Ksc2) * getH(Ksc2)) < 100eps(Float64) * 1.0e6 * sqrt(mc)
+
+    # Incomplete orthogonalization (iop > 0) and phiv keyword forwarding
+    Random.seed!(7)
+    An = randn(20, 20) / 5
+    bn = randn(20)
+    Ks_iop = arnoldi(An, bn; m = 5, iop = 2, reorth = true)
+    @test norm(An * getV(Ks_iop)[:, 1:5] - getV(Ks_iop) * getH(Ks_iop)) <
+        100eps(Float64) * opnorm(An, 2) * sqrt(5)
+    @test phiv(0.1, An, bn, 2; m = 5, reorth = true) ≈
+        phiv(0.1, An, bn, 2; m = 5, reorth = false)
+
+    # Adaptive DGKS Lanczos reorthogonalization on clustered/ill-conditioned Float32 and ComplexF32 spectra
+    A_clust = Diagonal(Float32[1.0e6; 1 .+ (1:5) .* eps(Float32) .* 16])
+    for b_clust in (Float32.(1:6), ComplexF32.(1:6, 6:-1:1))
+        Kc = arnoldi(A_clust, b_clust; m = 5, reorth = true)
+        Vc = getV(Kc)
+        Xc = Vc[:, 1:Kc.m]
+        @test norm(Xc' * Xc - I) < 100eps(Float32)
+        @test norm(A_clust * Xc - Vc * getH(Kc)) / norm(A_clust) < 100eps(Float32)
+    end
+
+    # Targeted one-step Lanczos recurrence check detecting a missing u[j] += coeff(U, c)
+    for T_step in (Float64, ComplexF64)
+        Ah_step = Hermitian(T_step[2.0 1.0; 1.0 3.0])
+        Vh_step = zeros(T_step, 2, 2)
+        Vh_step[:, 1] = T_step[1.0 + 1.0e-6, 0.0]
+        uh_step = zeros(real(T_step), 1)
+        vh_step = zeros(real(T_step), 1)
+        ExponentialUtilities.lanczos_step!(
+            1, Ah_step, Vh_step, uh_step, vh_step; reorth = true
+        )
+        @test norm(
+            Ah_step * Vh_step[:, 1] - uh_step[1] * Vh_step[:, 1] - vh_step[1] * Vh_step[:, 2]
+        ) < 20eps(real(T_step)) * norm(Ah_step * Vh_step[:, 1])
+    end
+
+    # With reorthogonalization, augmented operators use Arnoldi and reject Lanczos.
+    A_aug = Diagonal([1.0, 2.0])
+    B_aug = reshape([0.0, 1.0], 2, 1)
+    M_aug = [1.0 0.0 0.0; 0.0 2.0 1.0; 0.0 0.0 0.0]
+    K_aug = KrylovSubspace{Float64}(2, 2, 1)
+    arnoldi!(
+        K_aug, (A_aug, B_aug), ([1.0, 0.0], zeros(1));
+        m = 2, l = 1, mu = 1.0, t = 0.0, reorth = true
+    )
+    V_aug = getV(K_aug)
+    @test norm(M_aug * V_aug[:, 1:2] - V_aug * getH(K_aug)[:, 1:2]) < 100eps(Float64)
+
+    K_aug_bad = KrylovSubspace{Float64}(2, 2, 1)
+    @test_throws ArgumentError arnoldi!(
+        K_aug_bad, (A_aug, B_aug), ([1.0, 0.0], zeros(1));
+        m = 2, l = 1, mu = 1.0, t = 0.0, ishermitian = true, reorth = true
+    )
+    @test_throws ArgumentError lanczos!(
+        K_aug_bad, (A_aug, B_aug), ([1.0, 0.0], zeros(1));
+        m = 2, l = 1, mu = 1.0, t = 0.0, reorth = true
+    )
+
+    # Clustered Float32 spectrum requiring adaptive (>2) reorthogonalization passes
+    A_f32_clust = Diagonal(Float32[1.0f8; 16.0f0 .+ mod.(1:127, 2) .* eps(16.0f0)])
+    b_f32_clust = randn(Xoshiro(2), Float32, 128)
+    for isherm in (true, false)
+        K_f32 = arnoldi(A_f32_clust, b_f32_clust; ishermitian = isherm, reorth = true)
+        V_f32 = getV(K_f32)
+        X_f32 = V_f32[:, 1:K_f32.m]
+        @test norm(X_f32' * X_f32 - I) < 100eps(Float32)
+        @test norm(A_f32_clust * X_f32 - V_f32 * getH(K_f32)) / norm(A_f32_clust) <
+            100eps(Float32)
+    end
+
+    # Extreme-condition spectrum (1e20) with tol = 0: depending on BLAS FMA/reduction
+    # rounding this either completes m = 15 or breaks down early, and must stay
+    # finite, orthonormal, and satisfy the recurrence in both cases.
+    A_ext = Diagonal([1.0e20; 1.0:39.0])
+    b_ext = ones(40)
+    for isherm in (true, false)
+        K_ext = arnoldi(A_ext, b_ext; m = 15, tol = 0, ishermitian = isherm, reorth = true)
+        V_ext = getV(K_ext)
+        X_ext = V_ext[:, 1:K_ext.m]
+        @test all(isfinite, V_ext)
+        @test all(isfinite, getH(K_ext))
+        @test norm(X_ext' * X_ext - I) < 100eps(Float64)
+        @test norm(A_ext * X_ext - V_ext * getH(K_ext)) / norm(A_ext) < 100eps(Float64)
+    end
+
+    # Scaled-identity invariant-subspace collapse with tol = 0 in Float32 / ComplexF32
+    for (A_id, b_id, isherm) in (
+            (Diagonal(fill(16.0f0, 27)), randn(Xoshiro(15), Float32, 27), true),
+            (Diagonal(fill(ComplexF32(16), 17)), randn(Xoshiro(56), ComplexF32, 17), true),
+            (Diagonal(fill(1.0f0, 25)), randn(Xoshiro(92), Float32, 25), false),
+        )
+        K_id = arnoldi(A_id, b_id; tol = 0, ishermitian = isherm, reorth = true)
+        V_id = getV(K_id)
+        X_id = V_id[:, 1:K_id.m]
+        @test K_id.wasbreakdown
+        @test all(isfinite, V_id)
+        @test all(isfinite, getH(K_id))
+        @test norm(X_id' * X_id - I) < 100eps(Float32)
+        @test norm(A_id * X_id - V_id * getH(K_id)) / norm(A_id) < 100eps(Float32)
+        w_id = expv(0.25f0, A_id, b_id; tol = 0, ishermitian = isherm, reorth = true)
+        @test all(isfinite, w_id)
+        @test w_id ≈ exp(0.25f0 * A_id[1, 1]) * b_id
+    end
+
+    # Preserve genuine orthogonal residuals even when norm(A * x) >> norm(y)
+    s_big = 2.0f0^47
+    A_big = Float32[-s_big 1; 1 38 * s_big]
+    b_big = Float32[1, 0]
+    w_big_ref = exp(inv(Float64(s_big)) * Float64.(A_big)) * Float64.(b_big)
+    for isherm in (true, false)
+        w_big = expv(inv(s_big), A_big, b_big; ishermitian = isherm, reorth = true)
+        @test w_big ≈ Float32.(w_big_ref) rtol = 1.0f-5
+    end
+
+    # Identity matrices with tol = 0 and SymTridiagonal LAPACK fallback
+    for (T_id, b_id) in ((Float32, Float32[1, 5, 7]), (Float64, [1.0, 6.0, 9.0]))
+        A_eye = Diagonal(ones(T_id, 3))
+        w_eye = expv(T_id(0.25), A_eye, b_id; tol = 0, reorth = true)
+        @test all(isfinite, w_eye)
+        @test w_eye ≈ exp(T_id(0.25)) * b_id
+    end
+    for (T_eig, x_eig) in ((Float32, 2.0f0^-26), (Float64, 2.0^-55))
+        M_eig = T_eig[1 x_eig 0; x_eig 1 x_eig; 0 x_eig 1]
+        F_eig = ExponentialUtilities._hermitian_eigen!(copy(M_eig))
+        @test norm(F_eig.vectors * Diagonal(F_eig.values) * F_eig.vectors' - M_eig) < 100eps(T_eig)
+    end
+
+    # Near-floatmin operators collapse subnormal residuals cleanly
+    for T_fm in (Float32, Float64)
+        A_fm = Diagonal(fill(floatmin(T_fm), 3))
+        b_fm = ones(T_fm, 3)
+        for isherm in (true, false)
+            K_fm = arnoldi(A_fm, b_fm; tol = 0, ishermitian = isherm, reorth = true)
+            V_fm = getV(K_fm)
+            X_fm = V_fm[:, 1:K_fm.m]
+            @test K_fm.wasbreakdown
+            @test all(isfinite, V_fm)
+            @test norm(X_fm' * X_fm - I) < 100eps(T_fm)
+            @test norm(A_fm * X_fm - V_fm * getH(K_fm)) / norm(A_fm) < 100eps(T_fm)
+        end
+    end
+
+    # Multi-pass DGKS (>4 passes) on extreme operator scale separation
+    s32 = 2.0f0^100
+    A32_mp = Float32[-s32 0 1; 0 -s32 1; 1 1 74 * s32]
+    b32_mp = Float32[1, 1, 0]
+    w32_mp_ref = Float32.(exponential!(inv(big(s32)) * big.(A32_mp), ExpMethodGeneric()) * big.(b32_mp))
+    for isherm in (true, false)
+        K32_mp = arnoldi(A32_mp, b32_mp; m = 3, tol = 0, ishermitian = isherm, reorth = true)
+        V32_mp = getV(K32_mp)
+        X32_mp = V32_mp[:, 1:K32_mp.m]
+        @test K32_mp.m == 2
+        @test K32_mp.wasbreakdown
+        @test opnorm(X32_mp' * X32_mp - I) < 1.0f-5
+        w32_mp = expv(inv(s32), A32_mp, b32_mp; m = 3, tol = 0, ishermitian = isherm, reorth = true)
+        @test w32_mp ≈ w32_mp_ref rtol = 1.0f-3
+    end
+
+    s64 = 2.0^220
+    A64_mp = Float64[-s64 0 1; 0 -s64 1; 1 1 158 * s64]
+    b64_mp = Float64[1, 1, 0]
+    w64_mp_ref = Float64.(exponential!(inv(big(s64)) * big.(A64_mp), ExpMethodGeneric()) * big.(b64_mp))
+    for isherm in (true, false)
+        K64_mp = arnoldi(A64_mp, b64_mp; m = 3, tol = 0, ishermitian = isherm, reorth = true)
+        V64_mp = getV(K64_mp)
+        X64_mp = V64_mp[:, 1:K64_mp.m]
+        @test K64_mp.m == 2
+        @test K64_mp.wasbreakdown
+        @test opnorm(X64_mp' * X64_mp - I) < 1.0e-12
+        w64_mp = expv(inv(s64), A64_mp, b64_mp; m = 3, tol = 0, ishermitian = isherm, reorth = true)
+        @test w64_mp ≈ w64_mp_ref rtol = 1.0e-11
+    end
+
+    # Preserve genuine representable subnormal residuals (e.g. β = floatmin / 2)
+    for T_sub in (Float32, Float64, ComplexF32, ComplexF64)
+        R_sub = real(T_sub)
+        f_sub = floatmin(R_sub)
+        A_sub = Diagonal(T_sub[f_sub, 2 * f_sub])
+        b_sub = ones(T_sub, 2)
+        rtol_sub = R_sub == Float32 ? 1.0f-5 : 1.0e-12
+        for isherm in (true, false)
+            K_sub = arnoldi(A_sub, b_sub; m = 2, tol = 0, ishermitian = isherm, reorth = true)
+            V_sub = getV(K_sub)
+            X_sub = V_sub[:, 1:K_sub.m]
+            @test K_sub.m == 2
+            @test opnorm(X_sub' * X_sub - I) < rtol_sub
+            w_sub = expv(inv(f_sub), A_sub, b_sub; m = 2, tol = 0, ishermitian = isherm, reorth = true)
+            @test w_sub ≈ T_sub[exp(one(R_sub)), exp(R_sub(2))] rtol = rtol_sub
+        end
+    end
+
+    # Subnormal residual path on GPU-like arrays (JLArrays disallows scalar indexing)
+    f_jl = floatmin(Float32)
+    A_jl = JLArray(Matrix(Diagonal(Float32[f_jl, 2 * f_jl])))
+    b_jl = JLArray(ones(Float32, 2))
+    for isherm in (true, false)
+        w_jl = expv(inv(f_jl), A_jl, b_jl; m = 2, tol = 0, ishermitian = isherm, reorth = true)
+        @test w_jl isa JLArray
+        @test Array(w_jl) ≈ Float32[exp(1.0f0), exp(2.0f0)] rtol = 1.0f-5
+    end
+
+    # Subnormal operators near nextfloat(0): rescale before applyA! and projection
+    for T_subop in (Float32, Float64, ComplexF32, ComplexF64)
+        R_subop = real(T_subop)
+        q_subop = nextfloat(zero(R_subop))
+        rtol_subop = R_subop == Float32 ? 1.0f-4 : 1.0e-11
+        A_sub1 = Diagonal(T_subop[3 * q_subop, 3 * q_subop, 5 * q_subop, 5 * q_subop])
+        b_sub1 = ones(T_subop, 4)
+        A_sub2 = Diagonal(fill(T_subop(q_subop), 3))
+        b_sub2 = T_subop[1, 2, 3]
+        for isherm in (true, false)
+            K_sub1 = arnoldi(A_sub1, b_sub1; m = 4, tol = 0, ishermitian = isherm, reorth = true)
+            X_sub1 = getV(K_sub1)[:, 1:K_sub1.m]
+            @test K_sub1.m == 2
+            @test K_sub1.wasbreakdown
+            @test K_sub1.H[2, 1] ≈ q_subop rtol = rtol_subop
+            @test K_sub1.H[1, 1] ≈ 4 * q_subop rtol = rtol_subop
+            @test opnorm(X_sub1' * X_sub1 - I) < rtol_subop
+
+            K_sub2 = arnoldi(A_sub2, b_sub2; tol = 0, ishermitian = isherm, reorth = true)
+            @test K_sub2.m == 1
+            @test K_sub2.wasbreakdown
+            @test iszero(K_sub2.H[2, 1])
+
+            if R_subop == Float32
+                w_sub1 = expv(inv(Float64(q_subop)), A_sub1, b_sub1; m = 4, tol = 0, ishermitian = isherm, reorth = true)
+                @test w_sub1 ≈ T_subop[exp(3.0), exp(3.0), exp(5.0), exp(5.0)] rtol = rtol_subop
+                w_sub2 = expv(inv(Float64(q_subop)), A_sub2, b_sub2; tol = 0, ishermitian = isherm, reorth = true)
+                @test w_sub2 ≈ exp(1.0) .* b_sub2 rtol = rtol_subop
+            end
+        end
+    end
+
+    q32_jl = nextfloat(0.0f0)
+    A32_sub_jl = JLArray(Matrix(Diagonal(Float32[3 * q32_jl, 3 * q32_jl, 5 * q32_jl, 5 * q32_jl])))
+    b32_sub_jl = JLArray(ones(Float32, 4))
+    for isherm in (true, false)
+        w32_sub_jl = expv(inv(Float64(q32_jl)), A32_sub_jl, b32_sub_jl; m = 4, tol = 0, ishermitian = isherm, reorth = true)
+        @test w32_sub_jl isa JLArray
+        @test Array(w32_sub_jl) ≈ Float32[exp(3.0), exp(3.0), exp(5.0), exp(5.0)] rtol = 1.0f-4
+    end
+
+    # Mixed-scale operator overflow guard inside pre-applyA! rescaling
+    A_mix = Float32[2.0f0^80 -2.0f0^80; 0 1.0f-30]
+    b_mix = Float32[1, 1]
+    K_mix = arnoldi(A_mix, b_mix; tol = 0, ishermitian = false, reorth = true)
+    @test K_mix.m == 2
+    @test all(isfinite, getV(K_mix))
+    @test all(isfinite, getH(K_mix))
+
+    # BigFloat extreme scale separation (>64 DGKS passes) and identity collapse
+    setprecision(256) do
+        s_bf = BigFloat(2)^16384
+        c_bf = BigFloat(11365)
+        A_bf = BigFloat[-s_bf 0 1; 0 -s_bf 1; 1 1 c_bf * s_bf]
+        b_bf = BigFloat[1, 1, 0]
+        δ_bf = sqrt((c_bf + 1)^2 + 8 / s_bf^2)
+        ref_bf3 = 2 * (exp((c_bf - 1 + δ_bf) / 2) - exp((c_bf - 1 - δ_bf) / 2)) / (s_bf * δ_bf)
+        for isherm in (true, false)
+            K_bf = arnoldi(A_bf, b_bf; ishermitian = isherm, reorth = true, tol = 0)
+            @test K_bf.m == 2
+            @test K_bf.wasbreakdown
+            @test K_bf.H[2, 1] ≈ sqrt(BigFloat(2))
+            w_bf = expv(inv(s_bf), A_bf, b_bf; ishermitian = isherm, reorth = true, tol = 0)
+            @test w_bf[3] ≈ ref_bf3 rtol = 1.0e-15
+        end
+
+        # Genuine 65-pass BigFloat scale separation
+        A_bf6 = diagm([fill(-3 * s_bf, 6); 625 * s_bf])
+        A_bf6[1:6, end] .= 1
+        A_bf6[end, 1:6] .= 1
+        b_bf6 = [ones(BigFloat, 6); zero(BigFloat)]
+        for isherm in (true, false)
+            K_bf6 = arnoldi(A_bf6, b_bf6; m = 2, tol = 0, ishermitian = isherm, reorth = true)
+            @test K_bf6.m == 2
+            @test K_bf6.H[2, 1] ≈ sqrt(BigFloat(6))
+        end
+
+        # Complex BigFloat extreme scale separation (preserve small imaginary perturbation)
+        A_cbf = diagm(fill(-3 * s_bf, 6))
+        A_cbf[1, 1] = A_cbf[2, 2] = 0
+        A_cbf[1, 2] = A_cbf[2, 1] = -3 * s_bf
+        b_cbf = ones(Complex{BigFloat}, 6)
+        b_cbf[1] += im / s_bf
+        t_cbf = log(s_bf) / (3 * s_bf)
+        for isherm in (true, false), tol_cbf in (0, 1.0e-7)
+            K_cbf = arnoldi(A_cbf, b_cbf; m = 2, ishermitian = isherm, reorth = true, tol = tol_cbf)
+            @test K_cbf.m == 2
+            @test K_cbf.H[2, 1] ≈ sqrt(BigFloat(3))
+            @test imag.(expv(t_cbf, K_cbf)[1:2]) ≈ [BigFloat(0.5), BigFloat(-0.5)] rtol = 1.0e-12
+        end
+
+        A_bf_id = Diagonal(ones(BigFloat, 2))
+        b_bf_id = ones(BigFloat, 2)
+        for isherm in (true, false)
+            K_bf_id = arnoldi(A_bf_id, b_bf_id; ishermitian = isherm, tol = 0, reorth = true)
+            @test K_bf_id.m == 1
+            @test K_bf_id.wasbreakdown
+            @test iszero(K_bf_id.H[2, 1])
+        end
+    end
+
+    # Float16 identity orthogonality and breakdown
+    for isherm in (true, false), tol_f16 in (1.0e-7, 0)
+        K_f16 = arnoldi(
+            Diagonal(ones(Float16, 3)), ones(Float16, 3);
+            tol = tol_f16, ishermitian = isherm, reorth = true
+        )
+        X_f16 = Float64.(getV(K_f16)[:, 1:K_f16.m])
+        @test K_f16.m == 1
+        @test K_f16.wasbreakdown
+        @test norm(X_f16' * X_f16 - I) < 1.0e-2
+    end
+
+    # Scaled identities with nonuniform starting vectors at tol = 0
+    for (a_id, b_id) in ((floatmin(Float64), [1.0, 2.0, 3.0]), (16.0, [1.0, 6.0, 9.0]))
+        for isherm in (true, false)
+            K_uid = arnoldi(Diagonal(fill(a_id, 3)), b_id; ishermitian = isherm, reorth = true, tol = 0)
+            @test K_uid.m == 1
+            @test K_uid.wasbreakdown
+            @test iszero(K_uid.H[2, 1])
+        end
+    end
+
+    # Mixed-scale operator with hidden representable subnormal orthogonal component
+    for T_ms in (Float32, Float64)
+        q_ms = nextfloat(zero(T_ms))
+        t_ms = T_ms(2)^(T_ms == Float32 ? 40 : 100)
+        c_ms = T_ms(T_ms == Float32 ? 80 : 700)
+        b_ms = T_ms[1, 1, 1, 1, 0]
+        A_ms = diagm(T_ms[-1, -1, -1, -1, c_ms] / t_ms)
+        A_ms[5, 1:4] .= q_ms
+        A_ms[1:4, 5] .= q_ms
+        ref_ms = T_ms == Float32 ? 4.2156447f0 : 3.6246287336069626e8
+        rtol_ms = T_ms == Float32 ? 1.0f-4 : 1.0e-11
+        for isherm in (true, false), scale_ms in T_ms[1, 2]
+            K_ms = arnoldi(scale_ms * A_ms, b_ms; ishermitian = isherm, tol = 0, reorth = true)
+            @test K_ms.m == 2
+            @test K_ms.wasbreakdown
+            @test K_ms.H[2, 1] ≈ scale_ms * 2 * q_ms rtol = rtol_ms
+            @test expv(t_ms / scale_ms, K_ms)[5] ≈ ref_ms rtol = rtol_ms
+        end
+    end
+
+    # ForwardDiff nonfinite / overflowed partials terminate cleanly
+    v_dnan = ForwardDiff.Dual(0.0, NaN)
+    A_dnan = [one(v_dnan) v_dnan; v_dnan one(v_dnan)]
+    b_dnan = [1.0, 0.0]
+    A_dovf = fill(ForwardDiff.Dual(1.0, floatmax(Float64)), 4, 4)
+    b_dovf = ones(4)
+    for isherm in (true, false)
+        K_dnan = arnoldi(A_dnan, b_dnan; m = 1, ishermitian = isherm, reorth = true)
+        @test isnan(ForwardDiff.partials(getH(K_dnan)[1, 1])[1])
+        K_dovf = arnoldi(A_dovf, b_dovf; m = 1, ishermitian = isherm, reorth = true)
+        @test !isfinite(ForwardDiff.partials(getH(K_dovf)[1, 1])[1])
+    end
+
+    # NaN termination guard
+    for isherm in (true, false)
+        K_nan = arnoldi(fill(NaN, 2, 2), ones(2); ishermitian = isherm, reorth = true)
+        @test all(isnan, getV(K_nan)[:, 2])
+    end
+end
+
+@testset "Scaled projections retain finite coefficients" begin
+    for (T, k, n) in ((Float32, 70, 5), (Float64, 516, 3)), herm in (true, false)
+        # Scaling the product to floatmax can make the projection itself overflow.
+        s = prevfloat(T(2)^k)
+        A = Diagonal(fill(s, n))
+        b = ones(T, n)
+        K = arnoldi(A, b; m = 2, ishermitian = herm, reorth = true)
+        @test all(isfinite, getH(K))
+        @test all(isfinite, getV(K))
+        @test expv(inv(s), K) ≈ exp(one(T)) * b
+    end
+
+    # The previous Lanczos coefficient must also be representable after scaling.
+    s = prevfloat(2.0^600)
+    b = [1.0, 1.0 + 2.0^(-35)]
+    A = Diagonal([s, -s])
+    K = arnoldi(A, b; m = 2, reorth = true)
+    @test all(isfinite, getH(K))
+    @test all(isfinite, getV(K))
+    @test phiv(inv(s), K, 1; correct = true)[:, 1] ≈ exp.([1.0, -1.0]) .* b
+end
+
+@testset "Reorthogonalization at the limits of the exponent range" begin
+    for (T, k, c, l) in ((Float32, 30, 88, 80), (Float64, 100, 700, 600))
+        q = nextfloat(zero(T))
+        t = T(2)^k
+        for herm in (true, false)
+            # Roundoff in the first projection can hide the loss of q / 3 in A*x.
+            b = [ones(T, 9); zero(T)]
+            A = diagm([fill(-T(1.125) / t, 9); T(c) / t])
+            A[end, 1:9] .= A[1:9, end] .= q
+            # The invariant plane is spanned by b / 3 and the last coordinate.
+            g = 3 * Float64(q) * t
+            d = hypot((c + 1.125) / 2, g)
+            ref = 3g * exp((c - 1.125) / 2) * sinh(d) / d
+            for scale in (1, 2)
+                K = arnoldi(scale * A, b; m = 2, ishermitian = herm, reorth = true, tol = 0)
+                @test K.m == 2
+                @test K.H[2, 1] == (3 * scale) * q
+                @test expv(t / scale, K)[end] ≈ ref rtol = 100eps(T)
+            end
+
+            # Large terms cancel. The first scaling attempt overflows those terms.
+            z = T(2)^l
+            a = inv(t)
+            B = sparse(
+                T[
+                    -z z -a 0 q
+                    z -z 0 -a q
+                    -a 0 0 0 q
+                    0 -a 0 0 q
+                    q q q q c / t
+                ]
+            )
+            b4 = T[1, 1, 1, 1, 0]
+            K = arnoldi(B, b4; m = 2, ishermitian = herm, reorth = true, tol = 0)
+            @test K.m == 2
+            @test K.H[2, 1] == 2q
+            @test getV(K)[:, 1] == b4 / 2
+
+            # A large parallel component leaves only a few safe powers of two.
+            for (n, spare) in ((4, 1), (4, 4), (16, 5))
+                u = [ones(T, n); zero(T)]
+                s = ldexp(one(T), exponent(floatmax(T)) - spare)
+                C = diagm(-s * u)
+                C[end, 1:n] .= C[1:n, end] .= q
+                K = arnoldi(C, u; m = 2, ishermitian = herm, reorth = true, tol = 0)
+                @test K.H[2, 1] == sqrt(T(n)) * q
+            end
+
+            # Two residual entries of q / 2 have norm q / sqrt(2), which rounds to q.
+            s = ldexp(one(T), exponent(floatmax(T)) - 5)
+            v = T[1, 1, 1, 1, 0, 0]
+            D = diagm(-s * v)
+            D[5:6, 1] .= D[1, 5:6] .= q
+            K = arnoldi(D, v; m = 2, ishermitian = herm, reorth = true, tol = 0)
+            @test K.m == 2
+            @test K.H[2, 1] == q
+        end
+    end
 end
 
 @testset "PhivCache reuse (issue: cache reallocated every call)" begin
