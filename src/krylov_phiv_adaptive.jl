@@ -31,7 +31,9 @@ intuitive interface (vector `b` instead of a n-by-1 matrix `B`).
   - `ts` or `t`: requested output time(s).
   - `A`: square matrix or matrix-free operator satisfying the
     Matrix-Free Operator Interface page in the manual.
-  - `b`: initial vector.
+  - `b`: initial vector (`AbstractVector{T}`). `expv_timestep` allocates the
+    output with `similar(b, size(A, 1))` (or `similar(b, size(A, 1), length(ts))`
+    for vector `ts`). See the Starting and output vectors section of the manual.
 
 # Keywords
 
@@ -72,10 +74,12 @@ Non-allocating version of [`expv_timestep`](@ref).
 
 # Arguments
 
-  - `u` or `U`: output vector or output matrix, overwritten in place.
+  - `u` or `U`: output vector (`AbstractVector{T}`) or output matrix
+    (`AbstractMatrix{T}`), overwritten in place.
   - `t` or `ts`: requested output time(s).
   - `A`: square matrix or matrix-free operator.
-  - `b`: initial vector.
+  - `b`: initial vector (`AbstractVector{T}` matching `u` or `U`). See the
+    Starting and output vectors section of the manual.
 
 # Keywords
 

@@ -209,10 +209,13 @@ cache returned by [`get_subspace_cache`](@ref).
 
 # Arguments
 
-  - `w`: output vector, overwritten in place.
+  - `w`: output vector (`AbstractVector{T}` matching `Ks`), overwritten in
+    place.
   - `t`: scalar time or scale factor.
   - `A`: Hermitian matrix or matrix-free operator.
-  - `b`: input vector.
+  - `b`: input vector (`AbstractVector{T}` matching `Ks`), supporting `norm(b)`
+    and broadcasting into the first column of `Ks.V`. See the Starting and
+    output vectors section of the manual.
   - `Ks`: reusable `KrylovSubspace` with real recurrence coefficients.
   - `cache`: subspace-exponential workspace from [`get_subspace_cache`](@ref).
 
