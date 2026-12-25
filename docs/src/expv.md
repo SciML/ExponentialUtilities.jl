@@ -19,6 +19,8 @@ You can use any object as the "matrix" `A` as long as it implements the followin
   - `LinearAlgebra.opnorm(A, p=Inf)`. If this is not implemented or the default implementation can be slow, you can manually pass in the operator norm (a rough estimate is fine) using the keyword argument `opnorm`.
   - `LinearAlgebra.ishermitian(A)`. If this is not implemented or the default implementation can be slow, you can manually pass in the value using the keyword argument `ishermitian`.
 
+For the requirements on starting vectors `b` and output vectors `w` (including non-`AbstractVector` types), see [Starting and output vectors](@ref).
+
 ## Core API
 
 ```@docs

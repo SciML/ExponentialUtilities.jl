@@ -88,7 +88,13 @@ Compute the matrix-exponential-vector product with a Krylov approximation.
   - `t`: scalar time or scale factor.
   - `A`: square matrix or matrix-free operator satisfying the
     Matrix-Free Operator Interface page in the manual.
-  - `b`: input vector.
+  - `b`: input vector. In `:happy_breakdown` mode, `b` need not be an
+    `AbstractVector`, provided it satisfies the [`arnoldi`](@ref) requirements
+    and `similar(b, T)` returns an `AbstractVector` (`AbstractVector{<:Complex}`
+    for complex `t`) accepted by [`expv!`](@ref) (unless a custom `expv!` is
+    defined). In `:error_estimate` mode, `b` must be an `AbstractVector{T}` with
+    `T = promote_type(typeof(t), eltype(A), eltype(b))`. See the Starting and
+    output vectors section of the manual.
   - `Ks`: a precomputed [`KrylovSubspace`](@ref) for the `(A, b)` pair.
 
 # Keywords
@@ -120,8 +126,10 @@ employed by setting the kwarg `mode=:error_estimate`.
 
     expv(t, Ks; cache, expmethod = ExpMethodHigham2005Base()) -> exp(tA)b
 
-Compute the expv product using a pre-constructed Krylov subspace. The `expmethod`
-keyword selects the reduced matrix-exponential implementation.
+Compute the expv product using a pre-constructed Krylov subspace. Always
+returns a `Vector{promote_type(typeof(t), T)}` regardless of the type of `b`
+used to construct `Ks`. The `expmethod` keyword selects the reduced
+matrix-exponential implementation.
 """
 function expv(t, A, b; mode = :happy_breakdown, kwargs...)
     # Master dispatch function
@@ -188,7 +196,11 @@ output vector.
 
 # Arguments
 
-  - `w`: output vector, overwritten in place.
+  - `w`: output vector, overwritten in place. Must be an `AbstractVector`
+    (`AbstractVector{<:Complex}` for complex `t`) supporting `length`,
+    broadcast assignment `w .= false`, `mul!(w, Vm, v)` for a view `Vm` of the
+    Krylov basis and vector `v`, and `lmul!(beta, w)`. See the Starting and
+    output vectors section of the manual.
   - `t`: scalar time or scale factor.
   - `Ks`: populated [`KrylovSubspace`](@ref).
 
