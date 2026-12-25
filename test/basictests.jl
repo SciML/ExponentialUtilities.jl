@@ -630,6 +630,115 @@ end
     end
 end
 
+@testset "Phi 5-product degree-24+ kernels" begin
+    function phi_block_ref(A, p)
+        local n = size(A, 1)
+        local T = eltype(A)
+        W = zeros(T, n * (p + 1), n * (p + 1))
+        W[1:n, 1:n] .= A
+        for j in 0:(p - 1)
+            rb = j * n
+            W[(rb + 1):(rb + n), (rb + n + 1):(rb + 2n)] .= Matrix{T}(I, n, n)
+        end
+        eW = exp(W)
+        return [eW[1:n, (j * n + 1):((j + 1) * n)] for j in 0:p]
+    end
+
+    # Stored Float64 kernel coefficients expand to a degree-32 polynomial
+    # matching phi_p(z) = sum z^j / (j+p)! through z^24.
+    function poly_mul_bf(a, b)
+        r = zeros(BigFloat, length(a) + length(b) - 1)
+        for i in eachindex(a), j in eachindex(b)
+            r[i + j - 1] += a[i] * b[j]
+        end
+        return r
+    end
+    function poly_lc_bf(Bs, c, o, k)
+        r = zeros(BigFloat, maximum(length(Bs[i]) for i in 1:k))
+        for i in 1:k
+            ci = BigFloat(c[o + i])
+            bi = Bs[i]
+            for j in eachindex(bi)
+                r[j] += ci * bi[j]
+            end
+        end
+        return r
+    end
+    setprecision(BigFloat, 256) do
+        for p in (1, 2, 3)
+            inv_s, theta, c = ExponentialUtilities._phi_kernel_data(p)
+            is_bf = BigFloat(inv_s)
+            Bs = Vector{Vector{BigFloat}}(undef, 7)
+            Bs[1] = [BigFloat(1)]
+            Bs[2] = [BigFloat(0), is_bf]
+            Bs[3] = [BigFloat(0), BigFloat(0), is_bf^2]
+            Bs[4] = poly_mul_bf(poly_lc_bf(Bs, c, 0, 3), poly_lc_bf(Bs, c, 3, 3))
+            Bs[5] = poly_mul_bf(poly_lc_bf(Bs, c, 6, 4), poly_lc_bf(Bs, c, 10, 4))
+            Bs[6] = poly_mul_bf(poly_lc_bf(Bs, c, 14, 5), poly_lc_bf(Bs, c, 19, 5))
+            Bs[7] = poly_mul_bf(poly_lc_bf(Bs, c, 24, 6), poly_lc_bf(Bs, c, 30, 6))
+            P = poly_lc_bf(Bs, c, 36, 7)
+            @test length(P) == 33
+            # Coefficient errors at float64 rounding level (~1e-14..1e-13 for large
+            # intermediate cancellations at higher degrees).
+            max_err = maximum(abs(P[j + 1] * factorial(big(j + p)) - 1) for j in 0:24)
+            @test max_err < 1.0e-12
+            @test 3.0 < theta < 4.0
+        end
+    end
+
+    # Accuracy near threshold, large norm, and highly non-normal matrices
+    # (exercises both the opnorm <= theta fast path and alpha_r scaling).
+    Random.seed!(322)
+    M_rand = randn(8, 8)
+    M_rand ./= opnorm(M_rand, 1)
+    M_triu = triu(1.0e3 * randn(8, 8), 1) + Diagonal(0.5 * randn(8))
+    M_off = zeros(8, 8)
+    M_off[1, 8] = 1.0e4
+    for i in 1:7
+        M_off[i, i] = -0.5 * i
+    end
+    for p in (1, 2, 3)
+        _, theta, _ = ExponentialUtilities._phi_kernel_data(p)
+        for A in (
+                zeros(4, 4),
+                0.99 * theta * M_rand,
+                1.01 * theta * M_rand,
+                25.0 * M_rand,
+                M_triu,
+                M_off,
+            )
+            P = phi(A, p)
+            ref = phi_block_ref(A, p)
+            for j in 1:(p + 1)
+                @test P[j] ≈ ref[j] rtol = 1.0e-11 atol = 1.0e-12
+            end
+        end
+        # Zero-allocation reuse of PhiPadeCache for every p in 1:3
+        A = 10.0 * M_rand
+        cache = PhiPadeCache(A, p)
+        out = [Matrix{Float64}(undef, 8, 8) for _ in 1:(p + 1)]
+        run_k!(o, M, c) = phi!(o, M, p; caches = c)
+        run_k!(out, A, cache)
+        @test (@allocated run_k!(out, A, cache)) == 0
+        # Static matrix with norm > theta stays static and accurate
+        As = SMatrix{4, 4}(10.0 * randn(4, 4) / 4)
+        Rs = ExponentialUtilities._phi_almohy_generic(As, p)
+        @test all(r -> r isa SMatrix, Rs)
+        refs = phi_block_ref(Matrix(As), p)
+        for j in 1:(p + 1)
+            @test Matrix(Rs[j]) ≈ refs[j] rtol = 1.0e-10 atol = 1.0e-12
+        end
+        # Complex static matrix
+        Ac = SMatrix{4, 4}(5.0 * randn(ComplexF64, 4, 4) / 4)
+        Rc = ExponentialUtilities._phi_almohy_generic(Ac, p)
+        @test all(r -> r isa SMatrix, Rc)
+        refc = phi_block_ref(Matrix(Ac), p)
+        for j in 1:(p + 1)
+            @test Matrix(Rc[j]) ≈ refc[j] rtol = 1.0e-10 atol = 1.0e-12
+        end
+    end
+end
+
 @testset "Static Arrays" begin
     Random.seed!(0)
     for N in (3, 4, 6, 8), t in (0.1, 1.0, 10.0)
