@@ -256,7 +256,7 @@ function expv!(
         HSC <: HermitianSubspaceCache,
     }
     # TODO: this only implements the Lanczos algorithm for Hermitian matrices
-    # ks.H is tridiagonal, required for the expT! function above to call stegr!()
+    # ks.H is tridiagonal, required for the tridiagonal eigensolver in expT! above
     if !ishermitian
         error("Error estimation not yet available for non-Hermitian matrices.")
     end
