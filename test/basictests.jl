@@ -345,17 +345,17 @@ alloc_exponential(x, method) = @allocated exponential!(x, method)
     end
 
     if Threads.nthreads() > 1 && VERSION < v"1.12"
-        orders = 2:35
+        orders = 2:200
         start = Channel{Nothing}(1)
         observed = Threads.@spawn begin
             take!(start)
             precisions = Int[]
-            for _ in 1:100_000
+            for _ in 1:1_000_000
                 value = BigFloat(1) / 3
                 p = precision(value)
                 p == 256 || push!(precisions, p)
                 isempty(precisions) || break
-                yield()
+                GC.safepoint()
             end
             precisions
         end
