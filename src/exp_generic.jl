@@ -267,14 +267,9 @@ _coef_type(::Type{T}) where {T} = float(T)
     return QuoteNode(r)
 end
 
-# Evaluated at compile time for constant arguments, in the caller's world. The conversion
-# divides in `BigFloat`, with fixed precision (64 guard bits) and rounding mode.
+# Evaluated at compile time for constant arguments, in the caller's world.
 Base.@assume_effects :foldable function _pade_coeffs_foldable(::Type{T}, k, m) where {T}
-    return setprecision(BigFloat, precision(T) + 64) do
-        setrounding(BigFloat, RoundNearest) do
-            map(T, _pade_rationals(k, m))
-        end
-    end
+    return map(T, _pade_rationals(k, m))
 end
 
 function exp_pade_p(x, k::Val, m::Val)

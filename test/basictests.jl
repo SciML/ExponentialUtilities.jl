@@ -344,6 +344,29 @@ alloc_exponential(x, method) = @allocated exponential!(x, method)
         @test c === c13
     end
 
+    if Threads.nthreads() > 1 && VERSION < v"1.12"
+        orders = 2:35
+        start = Channel{Nothing}(1)
+        observed = Threads.@spawn begin
+            take!(start)
+            precisions = Int[]
+            for _ in 1:100_000
+                value = BigFloat(1) / 3
+                p = precision(value)
+                p == 256 || push!(precisions, p)
+                isempty(precisions) || break
+                yield()
+            end
+            precisions
+        end
+        convert_coefficients = Threads.@spawn begin
+            put!(start, nothing)
+            foreach(k -> exponential!(0.3, ExpMethodGeneric(k)), orders)
+        end
+        wait(convert_coefficients)
+        @test isempty(fetch(observed))
+    end
+
     # For isbits coefficient types the coefficients are folded at compile time, so no
     # `BigInt` arithmetic is left at runtime.
     xs = (0.3, 0.3f0, ForwardDiff.Dual(0.3, 1.0), @SMatrix([0.1 0.2; 0.3 0.4]))
