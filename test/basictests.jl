@@ -739,6 +739,80 @@ end
     end
 end
 
+@testset "Phi kernel scaling certification on Jordan blocks" begin
+    # Independent 512-bit reference: exponential of the augmented matrix by
+    # Taylor series with scaling and squaring.
+    function phi_bigref(A, p)
+        setprecision(BigFloat, 512) do
+            n = size(A, 1)
+            CT = eltype(A) <: Complex ? Complex{BigFloat} : BigFloat
+            W = zeros(CT, n * (p + 1), n * (p + 1))
+            W[1:n, 1:n] .= CT.(A)
+            for j in 0:(p - 1)
+                W[(j * n + 1):(j * n + n), ((j + 1) * n + 1):((j + 1) * n + n)] .= Matrix{CT}(I, n, n)
+            end
+            k = max(0, ceil(Int, log2(Float64(opnorm(W, 1)))) + 2)
+            Y = W / big(2)^k
+            E = Matrix{CT}(I, size(W)...)
+            term = copy(E)
+            for j in 1:60
+                term = term * Y / j
+                E += term
+            end
+            for _ in 1:k
+                E = E * E
+            end
+            return [Matrix{CT}(E[1:n, (j * n + 1):((j + 1) * n)]) for j in 0:p]
+        end
+    end
+    jordan_block(::Type{T}, n, d, off) where {T} =
+        [i == j ? T(d) : (j == i + 1 ? T(off) : zero(T)) for i in 1:n, j in 1:n]
+    # Entrywise relative agreement; entries that are exactly zero in the
+    # reference must stay negligible.
+    function entrywise_close(P, R; rtol = 1.0e-8)
+        return all(eachindex(R)) do i
+            R[i] == 0 ? abs(P[i]) <= 1.0e-12 : abs(P[i] - R[i]) <= rtol * abs(R[i])
+        end
+    end
+
+    all_close(Ps, Rs) = all(j -> entrywise_close(Matrix(Ps[j]), Rs[j]), eachindex(Rs))
+
+    A = jordan_block(Float64, 6, 0.5, 1.0e16)
+    Ac = jordan_block(ComplexF64, 6, 0.5 + 0.25im, 1.0e16 * (1 + 1im) / sqrt(2))
+    A_benign = [0.1 * sin(i + 2j) for i in 1:6, j in 1:6]
+    for p in 1:3
+        for M in (A, Ac)
+            R = phi_bigref(M, p)
+            P = phi(M, p)
+            @test all_close(P, R)
+
+            cache = PhiPadeCache(M, p)
+            out = [similar(M) for _ in 0:p]
+            phi!(out, M, p; caches = cache)
+            @test cache.info[] == 0
+            @test all_close(out, R)
+
+            # Reusing the cache across the benign / uncertified transitions
+            # matches fresh evaluations.
+            Mb = convert(Matrix{eltype(M)}, A_benign)
+            for X in (Mb, M, Mb)
+                phi!(out, X, p; caches = cache)
+                @test cache.info[] == 0
+                Pf = phi(X, p)
+                @test all(j -> isapprox(out[j], Pf[j]), 1:(p + 1))
+            end
+        end
+
+        Rs = ExponentialUtilities._phi_almohy_generic(SMatrix{6, 6}(A), p)
+        @test all(r -> r isa SMatrix, Rs)
+        R = phi_bigref(A, p)
+        @test all_close(Rs, R)
+        Rsc = ExponentialUtilities._phi_almohy_generic(SMatrix{6, 6}(Ac), p)
+        Rc = phi_bigref(Ac, p)
+        @test all_close(Rsc, Rc)
+    end
+end
+
 @testset "Static Arrays" begin
     Random.seed!(0)
     for N in (3, 4, 6, 8), t in (0.1, 1.0, 10.0)

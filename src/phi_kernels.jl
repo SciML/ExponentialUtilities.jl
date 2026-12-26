@@ -198,10 +198,20 @@ const _PHI3_KERNEL_PARAMS = (
     end
 end
 
+# Recovery forms phi_0 = A_s phi_1 + I and squares s times, which loses about
+# 2^s * eps(Float64) of relative accuracy on entries that are small next to
+# ||A||_1. Beyond _PHI_KERNEL_SMAX the scaling is not certified and the caller
+# uses the Pade path (info == 1).
+const _PHI_KERNEL_SMAX = 24
+
+@inline _phi_kernel_certify_s(s::Integer) = s <= _PHI_KERNEL_SMAX ? (s, 0) : (s, 1)
+
 # Select scaling exponent s for the 5-product degree-24+ kernel using
 # Al-Mohy--Liu's alpha_r sequence (r_max = 5) so highly non-normal matrices
 # avoid overscaling. Short-circuits when opnorm(A, 1) <= theta (no matrix
-# products needed since alpha_r <= opnorm(A, 1)).
+# products needed since alpha_r <= opnorm(A, 1)). Returns (s, info) with info
+# 0 for certified scaling, -1 for a non-finite input and 1 when s exceeds
+# _PHI_KERNEL_SMAX.
 function _phi_kernel_select_s!(cache::PhiPadeCache, A::AbstractMatrix, theta::Float64)
     nA = opnorm(A, 1)
     isfinite(nA) || return 0, -1
@@ -223,7 +233,7 @@ function _phi_kernel_select_s!(cache::PhiPadeCache, A::AbstractMatrix, theta::Fl
     end
     scale_val = (alpha > 0 && isfinite(alpha)) ? min(nA, alpha) : nA
     scale_val <= theta && return 0, 0
-    return max(ceil(Int, log2(scale_val / theta)), 0), 0
+    return _phi_kernel_certify_s(max(ceil(Int, log2(scale_val / theta)), 0))
 end
 
 function _phi_kernel_select_s(A::AbstractMatrix, theta::Float64)
@@ -245,7 +255,7 @@ function _phi_kernel_select_s(A::AbstractMatrix, theta::Float64)
     end
     scale_val = (alpha > 0 && isfinite(alpha)) ? min(nA, alpha) : nA
     scale_val <= theta && return 0, 0
-    return max(ceil(Int, log2(scale_val / theta)), 0), 0
+    return _phi_kernel_certify_s(max(ceil(Int, log2(scale_val / theta)), 0))
 end
 
 @inline function _phi_kcomb3!(dst, c, o, B1, B2)
@@ -296,7 +306,8 @@ end
 
 # In-place evaluation of the 5-product degree-24+ kernel for phi_p(A_s),
 # writing the scaled matrix A_s into cache.As and phi_p(A_s) into out_p.
-# Returns (s, info) where info == 0 on success and info == -1 on non-finite input/output.
+# Returns (s, info) where info == 0 on success, -1 on non-finite input/output
+# and 1 when the scaling is not certified.
 function _phi_almohy_kernel_eval!(out_p::AbstractMatrix, A::AbstractMatrix, p::Integer, cache::PhiPadeCache)
     inv_s, theta, c = _phi_kernel_data(p)
     s, info = _phi_kernel_select_s!(cache, A, theta)
