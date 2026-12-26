@@ -70,8 +70,7 @@ include("exp_generated/exp_3.jl")
 include("exp_generated/exp_4.jl")
 include("exp_generated/exp_5.jl")
 
-getmem(cache, k) = cache[k - 1] # Called from generated code
-getmem(cache::Higham2005Cache, k) = cache.slots[k - 1]
+getmem(cache::Higham2005Cache, k) = cache.slots[k - 1] # Called from generated code
 
 # C = A \ B. Called from generated code, threading the cache's `linsolve`.
 function ldiv_for_generated!(C, A, B, linsolve) # cached LinearSolve path
