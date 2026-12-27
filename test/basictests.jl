@@ -650,6 +650,30 @@ end
     end
 end
 
+@testset "expv with a sparse matrix and sparse vector" begin
+    rng = MersenneTwister(187)
+    n = 384
+    A = sprand(rng, n, n, 0.1)
+    b = SparseVector{Float64, Int32}(sprand(rng, n, 0.1))
+    dense_b = Vector(b)
+    t = 1.0e-3
+    y = @inferred expv(t, A, b)
+    @test y isa SparseVector{Float64, Int32}
+    @test y ≈ exp(t * Matrix(A)) * dense_b
+
+    expv_bytes(t, A, b) = @allocated expv(t, A, b)
+    expv(t, A, dense_b)
+    sparse_bytes = expv_bytes(t, A, b)
+    dense_bytes = expv_bytes(t, A, dense_b)
+    # Allow for converting the input and storing the sparse result.
+    @test sparse_bytes <= dense_bytes + 8n * sizeof(Int)
+
+    diagonal = spdiagm(0 => fill(-2.0, n))
+    y = @inferred expv(t, diagonal, b)
+    @test y isa SparseVector{Float64, Int32}
+    @test y ≈ exp(-2t) * b
+end
+
 @testset "Arnoldi & Krylov" begin
     Random.seed!(0)
     n = 20

@@ -1,6 +1,7 @@
 using SciMLTesting, ExponentialUtilities, JET, Test, LinearAlgebra
 using AllocCheck: check_allocs
 using ExplicitImports
+using SparseArrays: sparse, sparsevec
 
 # ExplicitImports only sees a package extension once its trigger weakdep is
 # loaded (`Base.get_extension` returns `nothing` otherwise), so loading
@@ -46,6 +47,12 @@ run_explicit_imports(
         ),
     ),
 )
+
+@testset "JET sparse expv" begin
+    A = sparse(fill(1.0, 32, 32))
+    b = sparsevec([1], [1.0], 32)
+    JET.@test_opt target_modules = (ExponentialUtilities,) expv(0.001, A, b)
+end
 
 @testset "AllocCheck static analysis of the Krylov hot path" begin
     # AllocCheck's `check_allocs` runs a whole-method static allocation analysis.

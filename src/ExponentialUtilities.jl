@@ -5,7 +5,7 @@ import LinearAlgebra: Diagonal, Hermitian, I, SingularException,
     SymTridiagonal, UniformScaling, axpy!, diagind, diagview, dot, eigen!,
     ishermitian, ldiv!, lmul!, lu!, mul!, norm, opnorm, rdiv!, rmul!
 import SparseArrays
-import SparseArrays: AbstractSparseArray, AbstractSparseMatrix, SparseMatrixCSC, nnz
+import SparseArrays: AbstractSparseArray, AbstractSparseMatrix, SparseMatrixCSC, SparseVector, nnz
 import Printf
 import Printf: @printf
 using ArrayInterface: ismutable, allowed_setindex!, fast_scalar_indexing,
