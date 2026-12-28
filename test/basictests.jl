@@ -189,10 +189,11 @@ exp_generic(A) = exponential!(copy(A), ExpMethodGeneric())
     @test A == A0
     @test exponential(SMatrix{3, 3}(A)) ≈ exp(A0)
 end
+# The sizes straddle the switch between the two LU algorithms of the Padé solve.
 @testset "cached exponential! Padé solve" begin
     rng = MersenneTwister(1)
     @testset "$T n=$n $(nameof(typeof(m)))" for (T, sizes) in (
-                (Float64, (4, 50)), (ComplexF64, (4,)),
+                (Float64, (4, 64, 65)), (ComplexF64, (4, 16, 17)),
             ),
             n in sizes, m in (ExpMethodHigham2005(), ExpMethodHigham2005Base())
 

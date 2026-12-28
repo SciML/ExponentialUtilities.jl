@@ -1,4 +1,4 @@
-using LinearSolve: LinearSolve, LinearProblem
+using LinearSolve: LinearSolve, LinearProblem, GenericLUFactorization, LUFactorization
 using PureGebal: PureGebal
 
 """
@@ -21,18 +21,7 @@ function alloc_mem(
     U = Matrix{T}(undef, n, n)
     V = Matrix{T}(undef, n, n)
     temp = Matrix{T}(undef, n, n)
-    # Cached LinearSolve workspace for the Padé denominator solves, using the
-    # default algorithm choice: it size-selects the fastest available LU
-    # (RecursiveFactorization when loaded — markedly faster than the generic
-    # small/medium n). The buffers are workspace-owned, so aliasing lets the
-    # factorization overwrite Abuf in place on every `solve!` (no n×n copy),
-    # keeping each call allocation-free.
-    Abuf = Matrix{T}(undef, n, n)
-    Bbuf = Matrix{T}(undef, n, n)
-    linsolve = LinearSolve.init(
-        LinearProblem(Abuf, Bbuf);
-        alias = LinearSolve.LinearAliasSpecifier(alias_A = true, alias_b = true)
-    )
+    linsolve = _pade_linsolve(A2)
     # PureGebal.balance! writes the permutation and the scale factors into this
     # caller-owned workspace, keeping balancing off the allocation path.
     balancer = PureGebal.GebalWorkspace(T, n)
@@ -100,7 +89,11 @@ const _PADE_C13 = (
     U, temp = temp, U # equivalent to U = A * U
     @. X = V + U
     @. temp = V - U
-    _pade_linsolve!(X, temp, linsolve)
+    if _use_generic_lu(temp)
+        _pade_linsolve!(X, temp, linsolve.small)
+    else
+        _pade_linsolve!(X, temp, linsolve.large)
+    end
     return X
 end
 
