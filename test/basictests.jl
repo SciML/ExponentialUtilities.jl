@@ -682,7 +682,8 @@ end
     y = zero_expv()
     @test y isa SparseVector{Float64, Int64}
     @test iszero(y)
-    @test @allocated zero_expv() <= 8nz * sizeof(Int)
+    zero_bytes = @allocated zero_expv()
+    @test zero_bytes <= 8nz * sizeof(Int)
 
     # The dense/sparse cutoff must not multiply the dimensions, which would
     # overflow on 32-bit platforms.
