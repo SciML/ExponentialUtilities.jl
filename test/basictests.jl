@@ -672,6 +672,23 @@ end
     y = @inferred expv(t, diagonal, b)
     @test y isa SparseVector{Float64, Int32}
     @test y ≈ exp(-2t) * b
+
+    # A zero input must not densify, however wide the stencil is.
+    nz = 4096
+    rows = [mod1(j + k, nz) for j in 1:nz for k in 0:31]
+    wide = sparse(rows, repeat(1:nz, inner = 32), fill(-2.0, 32nz), nz, nz)
+    zero_b = spzeros(nz)
+    zero_expv() = expv(0.1, wide, zero_b; ishermitian = false)
+    y = zero_expv()
+    @test y isa SparseVector{Float64, Int64}
+    @test iszero(y)
+    @test @allocated zero_expv() <= 8nz * sizeof(Int)
+
+    # The dense/sparse cutoff must not multiply the dimensions, which would
+    # overflow on 32-bit platforms.
+    @test ExponentialUtilities._use_sparse_expv_workspace(Int32(0), Int32(2^21), Int32(1024))
+    @test !ExponentialUtilities._use_sparse_expv_workspace(1024 * 31, 1024, 30)
+    @test ExponentialUtilities._use_sparse_expv_workspace(1024 * 31 - 1, 1024, 30)
 end
 
 @testset "Arnoldi & Krylov" begin

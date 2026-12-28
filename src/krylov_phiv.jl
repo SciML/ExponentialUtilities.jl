@@ -143,18 +143,20 @@ function _expv_hb(
     w = similar(b, promote_type(Tt, eltype(A), eltype(b)))
     return expv!(w, t, Ks; cache = cache, expmethod = expmethod)
 end
+function _use_sparse_expv_workspace(nnzA, n, m)
+    return n > 0 && div(nnzA, n) <= m
+end
 function _expv_hb(
         t, A::SparseMatrixCSC, b::SparseVector{Tb, Ti};
         m = min(30, size(A, 1)), kwargs...
     ) where {Tb, Ti}
     # Fill-in makes a sparse Arnoldi basis expensive to update. Use dense
     # workspace when the basis has at most as many entries as the stored matrix.
-    if nnz(A) < length(b) * (m + 1)
+    if iszero(b) || _use_sparse_expv_workspace(nnz(A), length(b), m)
         return invoke(_expv_hb, Tuple{Any, Any, Any}, t, A, b; m, kwargs...)
     end
     w = _expv_hb(t, A, Vector(b); m, kwargs...)
-    indices = findall(!iszero, w)
-    return SparseVector(length(w), convert(Vector{Ti}, indices), w[indices])
+    return SparseVector{eltype(w), Ti}(w)
 end
 function _expv_ee(
         t::Tt, A, b; m = min(30, size(A, 1)), tol = 1.0e-7, rtol = √(tol),

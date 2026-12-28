@@ -51,7 +51,7 @@ run_explicit_imports(
 @testset "JET sparse expv" begin
     A = sparse(fill(1.0, 32, 32))
     b = sparsevec([1], [1.0], 32)
-    JET.@test_opt target_modules = (ExponentialUtilities,) expv(0.001, A, b)
+    JET.@test_opt target_modules = (ExponentialUtilities,) ExponentialUtilities._expv_hb(0.001, A, b)
 end
 
 @testset "AllocCheck static analysis of the Krylov hot path" begin
