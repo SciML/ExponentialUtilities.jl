@@ -153,7 +153,8 @@ function _expv_hb(
         return invoke(_expv_hb, Tuple{Any, Any, Any}, t, A, b; m, kwargs...)
     end
     w = _expv_hb(t, A, Vector(b); m, kwargs...)
-    return SparseVector{eltype(w), Ti}(w)
+    indices = findall(!iszero, w)
+    return SparseVector(length(w), convert(Vector{Ti}, indices), w[indices])
 end
 function _expv_ee(
         t::Tt, A, b; m = min(30, size(A, 1)), tol = 1.0e-7, rtol = √(tol),
