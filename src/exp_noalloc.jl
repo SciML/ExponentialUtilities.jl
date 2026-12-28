@@ -78,6 +78,8 @@ function ldiv_for_generated!(C, A, B, linsolve) # cached LinearSolve path
     linsolve.A = A # alias the denominator slot: factorized in place
     linsolve.b = B
     sol = LinearSolve.solve!(linsolve)
+    # A failed solve (non-finite denominator) leaves `sol.u` unrelated to `A`.
+    LinearSolve.SciMLBase.successful_retcode(sol.retcode) || return fill!(C, NaN)
     copyto!(C, sol.u)
     return C
 end

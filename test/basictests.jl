@@ -189,6 +189,25 @@ exp_generic(A) = exponential!(copy(A), ExpMethodGeneric())
     @test A == A0
     @test exponential(SMatrix{3, 3}(A)) ≈ exp(A0)
 end
+@testset "cached exponential! Padé solve" begin
+    rng = MersenneTwister(1)
+    @testset "$T n=$n $(nameof(typeof(m)))" for (T, sizes) in (
+                (Float64, (4, 50)), (ComplexF64, (4,)),
+            ),
+            n in sizes, m in (ExpMethodHigham2005(), ExpMethodHigham2005Base())
+
+        A = randn(rng, T, n, n) / n
+        cache = alloc_mem(A, m)
+        @test exponential!(copy(A), m, cache) ≈ exp(A)
+        if m isa ExpMethodHigham2005
+            # Balancing is off so that the NaN reaches the solve.
+            B = copy(A)
+            B[2, 1] = NaN
+            @test all(isnan, exponential!(B, ExpMethodHigham2005(false), cache))
+            @test exponential!(copy(A), m, cache) ≈ exp(A)
+        end
+    end
+end
 @testset "exp_generic" begin
     for n in [5, 10, 30, 50, 100, 500]
         M = rand(n, n)
