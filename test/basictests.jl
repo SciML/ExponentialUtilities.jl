@@ -666,7 +666,7 @@ end
     sparse_bytes = expv_bytes(t, A, b)
     dense_bytes = expv_bytes(t, A, dense_b)
     # Allow for converting the input and storing the sparse result.
-    @test sparse_bytes <= dense_bytes + 8n * sizeof(Int)
+    @test sparse_bytes <= dense_bytes + 4n * (sizeof(Float64) + sizeof(Int))
 
     diagonal = spdiagm(0 => fill(-2.0, n))
     y = @inferred expv(t, diagonal, b)
@@ -680,7 +680,7 @@ end
     zero_b = spzeros(nz)
     zero_expv() = expv(0.1, wide, zero_b; ishermitian = false)
     y = zero_expv()
-    @test y isa SparseVector{Float64, Int64}
+    @test y isa typeof(zero_b)
     @test iszero(y)
     zero_bytes = @allocated zero_expv()
     @test zero_bytes <= 8nz * sizeof(Int)

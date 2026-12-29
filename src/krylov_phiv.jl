@@ -116,7 +116,10 @@ A Krylov subspace is constructed using `arnoldi` and `exp!` is called
 on the Hessenberg matrix. Consult `arnoldi` for the values of the
 keyword arguments. An alternative algorithm, where an error estimate
 generated on-the-fly is used to terminate the Krylov iteration, can be
-employed by setting the kwarg `mode=:error_estimate`.
+employed by setting the kwarg `mode=:error_estimate`. In happy-breakdown
+mode with a sparse CSC matrix and a sparse starting vector, `expv` may
+allocate a dense basis with `m + 1` columns when the matrix has at least that
+many stored entries per row on average, even if the iteration terminates early.
 
     expv(t, Ks; cache, expmethod = ExpMethodHigham2005Base()) -> exp(tA)b
 
