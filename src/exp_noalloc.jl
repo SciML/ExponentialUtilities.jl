@@ -42,17 +42,37 @@ struct Higham2005Cache{V <: AbstractVector, L}
     linsolve::L
 end
 
-# LinearSolve's default algorithm choice with alias_A/alias_b: size-selects the
-# fastest LU (RecursiveFactorization when loaded), refactorizes in place. Only
-# for dense strided BLAS matrices; other types (GPU, BigFloat, ...) keep the
+# Workspaces for the Padé denominator solve: `GenericLUFactorization` is faster
+# for small matrices and the BLAS-backed `LUFactorization` for larger ones. Naming
+# both algorithms, rather than using LinearSolve's default, avoids compiling every
+# algorithm the default can select. Only the workspace matching `size(A, 1)` is used,
+# the other one is empty.
+struct PadeLinSolve{S, L}
+    small::S
+    large::L
+end
+
+# Largest size for which the generic LU is used rather than the BLAS one.
+_generic_lu_maxsize(::Type{<:Real}) = 64
+_generic_lu_maxsize(::Type{<:Complex}) = 16
+_use_generic_lu(A) = size(A, 1) <= _generic_lu_maxsize(eltype(A))
+
+function _pade_lincache(A, n, alg)
+    return LinearSolve.init(
+        LinearProblem(similar(A, n, n), similar(A, n, n)), alg;
+        alias = LinearSolve.LinearAliasSpecifier(alias_A = true, alias_b = true)
+    )
+end
+
+# Only for dense strided BLAS matrices; other types (GPU, BigFloat, ...) keep the
 # `lu!` fallback in `ldiv_for_generated!`.
 function _pade_linsolve(A::StridedMatrix{<:BlasFloat})
     A isa GPUArraysCore.AbstractGPUArray && return nothing
-    Abuf = similar(A)
-    Bbuf = similar(A)
-    return LinearSolve.init(
-        LinearProblem(Abuf, Bbuf);
-        alias = LinearSolve.LinearAliasSpecifier(alias_A = true, alias_b = true)
+    n = size(A, 1)
+    small = _use_generic_lu(A)
+    return PadeLinSolve(
+        _pade_lincache(A, small ? n : 0, GenericLUFactorization()),
+        _pade_lincache(A, small ? 0 : n, LUFactorization())
     )
 end
 _pade_linsolve(A) = nothing
@@ -74,10 +94,19 @@ getmem(cache, k) = cache[k - 1] # Called from generated code
 getmem(cache::Higham2005Cache, k) = cache.slots[k - 1]
 
 # C = A \ B. Called from generated code, threading the cache's `linsolve`.
-function ldiv_for_generated!(C, A, B, linsolve) # cached LinearSolve path
+function ldiv_for_generated!(C, A, B, linsolve::PadeLinSolve) # cached LinearSolve path
+    return if _use_generic_lu(A)
+        _ldiv_cached!(C, A, B, linsolve.small)
+    else
+        _ldiv_cached!(C, A, B, linsolve.large)
+    end
+end
+function _ldiv_cached!(C, A, B, linsolve)
     linsolve.A = A # alias the denominator slot: factorized in place
     linsolve.b = B
     sol = LinearSolve.solve!(linsolve)
+    # A failed solve (non-finite denominator) leaves `sol.u` unrelated to `A`.
+    LinearSolve.SciMLBase.successful_retcode(sol.retcode) || return fill!(C, NaN)
     copyto!(C, sol.u)
     return C
 end
