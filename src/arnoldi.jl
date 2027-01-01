@@ -128,7 +128,11 @@ Perform Arnoldi iterations to obtain the Krylov subspace ``K_m(A, b)``.
   - `A`: a square matrix or a matrix-free operator satisfying the
     Matrix-Free Operator Interface page in the manual. With `reorth = true`,
     matrix-free products use the original basis vector even on breakdown.
-  - `b`: starting vector.
+  - `b`: starting vector. Need not be an `AbstractVector`; requires `eltype`,
+    `length`, `norm`, `similar(b, T, (n, m + 1))` returning an
+    `AbstractMatrix{T}`, and either `eachindex`/`getindex` (when
+    `fast_scalar_indexing(V)` is `true`) or broadcasting against `V[:, 1]`
+    (otherwise). See the Starting and output vectors section of the manual.
 
 # Keywords
 
@@ -552,7 +556,11 @@ Populate an existing [`KrylovSubspace`](@ref) without allocating its basis.
   - `Ks`: reusable Krylov storage whose element and storage types must support
     `A` and `b`.
   - `A`: square matrix or matrix-free operator.
-  - `b`: starting vector.
+  - `b`: starting vector. Need not be an `AbstractVector` (for non-augmented
+    inputs); requires `length`, `norm`, and either `eachindex`/`getindex` (when
+    `fast_scalar_indexing(V)` is `true`) or broadcasting against `V[:, 1]`
+    (otherwise) when `init == 0`. See the Starting and output vectors section of
+    the manual.
 
 # Keywords
 
@@ -689,7 +697,11 @@ a Hermitian operator.
 
   - `Ks`: reusable Krylov storage with real-valued Hessenberg coefficients.
   - `A`: Hermitian matrix or matrix-free operator.
-  - `b`: starting vector.
+  - `b`: starting vector. Need not be an `AbstractVector` (for non-augmented
+    inputs); requires `length`, `norm`, and either `eachindex`/`getindex` (when
+    `fast_scalar_indexing(V)` is `true`) or broadcasting against `V[:, 1]`
+    (otherwise) when `init == 0`. See the Starting and output vectors section of
+    the manual.
 
 # Keywords
 

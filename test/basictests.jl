@@ -1862,6 +1862,71 @@ end
     end
 end
 
+module ExternalStartingVector
+    using LinearAlgebra
+    export WrappedVector, WrappedVecOut, InplaceOnlyVector
+
+    struct WrappedVector{T}
+        data::Vector{T}
+    end
+    Base.length(b::WrappedVector) = length(b.data)
+    Base.eltype(::Type{WrappedVector{T}}) where {T} = T
+    Base.eachindex(b::WrappedVector) = eachindex(b.data)
+    Base.getindex(b::WrappedVector, i::Int) = b.data[i]
+    LinearAlgebra.norm(b::WrappedVector) = norm(b.data)
+    Base.similar(b::WrappedVector, ::Type{S}) where {S} = WrappedVector(similar(b.data, S))
+    Base.similar(b::WrappedVector, ::Type{S}, dims::Dims) where {S} = similar(b.data, S, dims)
+
+    struct WrappedVecOut{T}
+        data::Vector{T}
+    end
+    Base.length(b::WrappedVecOut) = length(b.data)
+    Base.eltype(::Type{WrappedVecOut{T}}) where {T} = T
+    Base.eachindex(b::WrappedVecOut) = eachindex(b.data)
+    Base.getindex(b::WrappedVecOut, i::Int) = b.data[i]
+    LinearAlgebra.norm(b::WrappedVecOut) = norm(b.data)
+    Base.similar(b::WrappedVecOut, ::Type{S}) where {S} = similar(b.data, S)
+    Base.similar(b::WrappedVecOut, ::Type{S}, dims::Dims) where {S} = similar(b.data, S, dims)
+
+    struct InplaceOnlyVector
+        data::Vector{Float64}
+    end
+    Base.length(b::InplaceOnlyVector) = length(b.data)
+    Base.eachindex(b::InplaceOnlyVector) = eachindex(b.data)
+    Base.getindex(b::InplaceOnlyVector, i::Int) = b.data[i]
+    LinearAlgebra.norm(b::InplaceOnlyVector) = norm(b.data)
+end
+
+@testset "Starting vector generic interface" begin
+    A = [-2.0 1.0; 1.0 -2.0]
+    bdata = [1.0, 0.0]
+
+    b = ExternalStartingVector.WrappedVector(bdata)
+    Ks = arnoldi(A, b; m = 2)
+    w_ks = expv(0.1, Ks)
+    @test w_ks isa Vector{Float64}
+    @test w_ks ≈ exp(0.1A) * bdata
+    @test_throws MethodError expv(0.1, A, b; m = 2)
+    @test_throws MethodError expv(0.1, A, b; m = 2, mode = :error_estimate)
+
+    bv = ExternalStartingVector.WrappedVecOut(bdata)
+    wv = expv(0.1, A, bv; m = 2)
+    @test wv isa Vector{Float64}
+    @test wv ≈ exp(0.1A) * bdata
+    wv_c = expv(0.1im, A, bv; m = 2)
+    @test wv_c isa Vector{ComplexF64}
+    @test wv_c ≈ exp(0.1im * A) * bdata
+    @test_throws MethodError expv(0.1, A, bv; m = 2, mode = :error_estimate)
+
+    bi = ExternalStartingVector.InplaceOnlyVector(bdata)
+    Ks_a = KrylovSubspace{Float64}(2, 2)
+    arnoldi!(Ks_a, A, bi; m = 2, ishermitian = false)
+    @test expv(0.1, Ks_a) ≈ exp(0.1A) * bdata
+    Ks_l = KrylovSubspace{Float64, Float64}(2, 2)
+    lanczos!(Ks_l, A, bi; m = 2)
+    @test expv(0.1, Ks_l) ≈ exp(0.1A) * bdata
+end
+
 @testset "Issue 206 - Double64 with pade order 13" begin
     using ExponentialUtilities: pade_order_for_type, _needs_higher_order
 
