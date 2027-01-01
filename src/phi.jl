@@ -155,6 +155,10 @@ algorithm of Al-Mohy and Liu (arXiv:2506.01193), which computes all of
 types fall back to calling `phiv_dense` on each basis vector (`O(m (m+k)^3)`). If
 `A` is `Diagonal`, the scalar `phi` is instead applied to each diagonal element
 and the return values are also `Diagonal`s.
+
+For orders `k <= 3`, `Float64`/`ComplexF64` matrices with `opnorm(A, 1)` below a
+threshold between 3.3 and 4 (depending on `k`) evaluate ``\\varphi_k(A)`` with a
+5-product polynomial. Other matrices use the Padé approximant.
 """
 function phi(A::AbstractMatrix{T}, k; kwargs...) where {T <: Number}
     m = size(A, 1)

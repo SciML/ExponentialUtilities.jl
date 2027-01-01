@@ -471,13 +471,19 @@ function _phi_almohy!(
         cache::PhiPadeCache
     )
     n = size(A, 1)
-    m, s, tau = _select_parameters_phi!(cache, A, p)
     As = cache.As
-    @. As = A / exp2(s)
-    _phi_pade_coef!(cache.Ncoef, cache.Dcoef, cache.Amat, m, p)
-    Nm, Dm = _paterson_stockmeyer!(cache, As, m, tau)
-
-    info = _phi_solve!(cache, Dm, Nm, out[p + 1])
+    if _phi_use_kernel(A, p)
+        _phi_cache_check(cache, n, 5)
+        s, info = 0, 0
+        copyto!(As, A)
+        _phi_almohy_kernel_eval!(out[p + 1], As, p, cache)
+    else
+        m, s, tau = _select_parameters_phi!(cache, A, p)
+        @. As = A / exp2(s)
+        _phi_pade_coef!(cache.Ncoef, cache.Dcoef, cache.Amat, m, p)
+        Nm, Dm = _paterson_stockmeyer!(cache, As, m, tau)
+        info = _phi_solve!(cache, Dm, Nm, out[p + 1])
+    end
     if info == 0 && !all(isfinite, out[p + 1])
         # NaN/Inf inputs reach here with info == 0 (the LU does not flag NaN
         # pivots); report them so integrators can test cache.info[] alone.
@@ -620,24 +626,33 @@ returned matrices have the same type as `A` (e.g. an `SMatrix` input yields
 workspace path does not apply.
 """
 function _phi_almohy_generic(A::AbstractMatrix, p::Integer)
-    m, s, tau = _select_parameters_phi(A, p)
-    As = A ./ exp2(s)
-    m1 = m + 1
-    Ncoef = Vector{Float64}(undef, m1)
-    Dcoef = Vector{Float64}(undef, m1)
-    Amat = Matrix{Float64}(undef, m1, m1)
-    _phi_pade_coef!(Ncoef, Dcoef, Amat, m, p)
-    Nm, Dm = _paterson_stockmeyer(As, Ncoef, Dcoef, tau, m)
+    if _phi_use_kernel(A, p)
+        s = 0
+        As = A ./ exp2(s)
+        Rmp = _phi_kernel_eval(As, p)
+    else
+        m, s, tau = _select_parameters_phi(A, p)
+        As = A ./ exp2(s)
+        m1 = m + 1
+        Ncoef = Vector{Float64}(undef, m1)
+        Dcoef = Vector{Float64}(undef, m1)
+        Amat = Matrix{Float64}(undef, m1, m1)
+        _phi_pade_coef!(Ncoef, Dcoef, Amat, m, p)
+        Nm, Dm = _paterson_stockmeyer(As, Ncoef, Dcoef, tau, m)
+
+        # No-throw on a numerically singular denominator (pathological input):
+        # NaN results let adaptive integrators reject the step instead of
+        # aborting.
+        Rmp = try
+            Dm \ Nm
+        catch e
+            e isa SingularException || rethrow()
+            zero(As) .+ eltype(As)(NaN)
+        end
+    end
 
     Rm = Vector{typeof(As)}(undef, p + 1)
-    # No-throw on a numerically singular denominator (pathological input): NaN
-    # results let adaptive integrators reject the step instead of aborting.
-    Rm[p + 1] = try
-        Dm \ Nm
-    catch e
-        e isa SingularException || rethrow()
-        zero(As) .+ eltype(As)(NaN)
-    end
+    Rm[p + 1] = Rmp
     Id = one(As)
     for k in p:-1:1
         Rm[k] = As * Rm[k + 1] + Id / _factf(k - 1)
