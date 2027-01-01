@@ -78,20 +78,7 @@ end
 #   (m+p)! m! / ((2m+p)! (2m+p+1)!)
 #     = prod_{j=1}^{m} 1/(m+p+j) * prod_{j=1}^{m+p+1} 1/(m+j),
 #
-# accumulated as a product of sub-unit factors so no intermediate factorial can
-# spuriously overflow (each factor < 1, so the running product is monotonically
-# decreasing and underflows only when the true value does).
-@inline function _phi_be_coeff(m::Integer, p::Integer)
-    r = 1.0
-    for j in 1:m
-        r /= (m + p + j)
-    end
-    for j in 1:(m + p + 1)
-        r /= (m + j)
-    end
-    return r
-end
-
+# accumulated in log space so large p cannot underflow.
 @inline function _phi_log_be_coeff(m::Integer, p::Integer)
     r = 0.0
     for j in 1:m
