@@ -686,8 +686,7 @@ end
         end
     end
 
-    # Accuracy near threshold, large norm, and highly non-normal matrices
-    # (exercises both the opnorm <= theta fast path and alpha_r scaling).
+    # Accuracy on both sides of the opnorm <= theta kernel guard.
     Random.seed!(322)
     M_rand = randn(8, 8)
     M_rand ./= opnorm(M_rand, 1)
@@ -714,19 +713,23 @@ end
             end
         end
         # Zero-allocation reuse of PhiPadeCache for every p in 1:3
-        A = 10.0 * M_rand
-        cache = PhiPadeCache(A, p)
-        out = [Matrix{Float64}(undef, 8, 8) for _ in 1:(p + 1)]
         run_k!(o, M, c) = phi!(o, M, p; caches = c)
-        run_k!(out, A, cache)
-        @test (@allocated run_k!(out, A, cache)) == 0
-        # Static matrix with norm > theta stays static and accurate
-        As = SMatrix{4, 4}(10.0 * randn(4, 4) / 4)
-        Rs = ExponentialUtilities._phi_almohy_generic(As, p)
-        @test all(r -> r isa SMatrix, Rs)
-        refs = phi_block_ref(Matrix(As), p)
-        for j in 1:(p + 1)
-            @test Matrix(Rs[j]) ≈ refs[j] rtol = 1.0e-10 atol = 1.0e-12
+        for A in (M_rand, 10.0 * M_rand)
+            cache = PhiPadeCache(A, p)
+            out = [Matrix{Float64}(undef, 8, 8) for _ in 1:(p + 1)]
+            run_k!(out, A, cache)
+            @test (@allocated run_k!(out, A, cache)) == 0
+        end
+        # Static matrices on both sides of the guard stay static and accurate
+        M4 = randn(4, 4)
+        M4 ./= opnorm(M4, 1)
+        for As in (SMatrix{4, 4}(M4), SMatrix{4, 4}(10.0 * M4))
+            Rs = ExponentialUtilities._phi_almohy_generic(As, p)
+            @test all(r -> r isa SMatrix, Rs)
+            refs = phi_block_ref(Matrix(As), p)
+            for j in 1:(p + 1)
+                @test Matrix(Rs[j]) ≈ refs[j] rtol = 1.0e-10 atol = 1.0e-12
+            end
         end
         # Complex static matrix
         Ac = SMatrix{4, 4}(5.0 * randn(ComplexF64, 4, 4) / 4)
@@ -739,7 +742,7 @@ end
     end
 end
 
-@testset "Phi kernel scaling certification on Jordan blocks" begin
+@testset "Phi kernel guard on non-normal matrices" begin
     # Independent 512-bit reference: exponential of the augmented matrix by
     # Taylor series with scaling and squaring.
     function phi_bigref(A, p)
@@ -792,13 +795,15 @@ end
             @test cache.info[] == 0
             @test all_close(out, R)
 
-            # Reusing the cache across the benign / uncertified transitions
-            # matches fresh evaluations.
+            # Reusing the cache across kernel / Pade transitions matches
+            # fresh evaluations.
             Mb = convert(Matrix{eltype(M)}, A_benign)
             for X in (Mb, M, Mb)
+                original = copy(X)
                 phi!(out, X, p; caches = cache)
                 @test cache.info[] == 0
-                Pf = phi(X, p)
+                @test X == original
+                Pf = phi(original, p)
                 @test all(j -> isapprox(out[j], Pf[j]), 1:(p + 1))
             end
         end
@@ -810,6 +815,36 @@ end
         Rsc = ExponentialUtilities._phi_almohy_generic(SMatrix{6, 6}(Ac), p)
         Rc = phi_bigref(Ac, p)
         @test all_close(Rsc, Rc)
+    end
+
+    # N^2 = 0, so phi_j(d*I + N) = phi_j(d)*I + phi_j'(d)*N with
+    # phi_j' = phi_j - j * phi_{j+1}. The power norms stay small while the
+    # entries of N are large.
+    function nilpotent_ref(N, d, p)
+        return setprecision(BigFloat, 256) do
+            f(j) = sum(big(d)^k / factorial(big(k + j)) for k in 0:40)
+            [Matrix(f(j) * I + (f(j) - j * f(j + 1)) * big.(N)) for j in 0:p]
+        end
+    end
+    normclose(Ps, Rs) = all(j -> norm(Matrix(Ps[j]) - Rs[j]) <= 1.0e-8 * norm(Rs[j]), eachindex(Rs))
+    N1 = [1.0 1.0; -1.0 -1.0]
+    # The order-1 Pade evaluation itself is inaccurate on the middle case.
+    cases = ((1.5, 2.0^-20, 1:3), (65536.0, 2.0^-20, 2:3), (262144.0, 0.0, 1:3))
+    for (scale, d, orders) in cases, T in (Float64, ComplexF64)
+        N = T.(scale * N1)
+        A = N + d * I
+        for p in orders
+            R = nilpotent_ref(N, d, p)
+            @test normclose(phi(A, p), R)
+            cache = PhiPadeCache(A, p)
+            out = [similar(A) for _ in 0:p]
+            for _ in 1:2
+                phi!(out, A, p; caches = cache)
+                @test cache.info[] == 0
+                @test normclose(out, R)
+            end
+            @test normclose(ExponentialUtilities._phi_almohy_generic(SMatrix{2, 2}(A), p), R)
+        end
     end
 end
 

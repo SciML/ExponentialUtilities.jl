@@ -4,10 +4,10 @@
 # whose Taylor expansion agrees with phi_p(A) = sum_{j>=0} A^j / (j+p)!
 # through A^24 (compared to degree 12 for 5-product Paterson--Stockmeyer).
 #
-# Scheme form (with Y = A_s / s_k):
+# Scheme form (with Y = A / s_k):
 #   B_0 = I, B_1 = Y, B_2 = Y * Y                               (product 1)
 #   B_{k+1} = (sum_{j<=k} a_{kj} B_j) * (sum_{j<=k} b_{kj} B_j) (products 2..5)
-#   phi_p(A_s) ≈ sum_{j<=6} c_j B_j
+#   phi_p(A) ≈ sum_{j<=6} c_j B_j
 #
 # Coefficients (MIT license) from Frostbyrne/matrix-exp-schemes
 # (DOI: 10.5281/zenodo.24943348), cert/phi{1,2,3}_m5d24.json.
@@ -198,65 +198,11 @@ const _PHI3_KERNEL_PARAMS = (
     end
 end
 
-# Recovery forms phi_0 = A_s phi_1 + I and squares s times, which loses about
-# 2^s * eps(Float64) of relative accuracy on entries that are small next to
-# ||A||_1. Beyond _PHI_KERNEL_SMAX the scaling is not certified and the caller
-# uses the Pade path (info == 1).
-const _PHI_KERNEL_SMAX = 24
-
-@inline _phi_kernel_certify_s(s::Integer) = s <= _PHI_KERNEL_SMAX ? (s, 0) : (s, 1)
-
-# Select scaling exponent s for the 5-product degree-24+ kernel using
-# Al-Mohy--Liu's alpha_r sequence (r_max = 5) so highly non-normal matrices
-# avoid overscaling. Short-circuits when opnorm(A, 1) <= theta (no matrix
-# products needed since alpha_r <= opnorm(A, 1)). Returns (s, info) with info
-# 0 for certified scaling, -1 for a non-finite input and 1 when s exceeds
-# _PHI_KERNEL_SMAX.
-function _phi_kernel_select_s!(cache::PhiPadeCache, A::AbstractMatrix, theta::Float64)
-    nA = opnorm(A, 1)
-    isfinite(nA) || return 0, -1
-    nA <= theta && return 0, 0
-    r_max = 5
-    eta = cache.eta
-    mul!(cache.pow1, A, A)
-    eta[1] = opnorm(cache.pow1, 1)^(1 / 2)
-    cur, oth = cache.pow1, cache.pow2
-    for j in 2:r_max
-        mul!(oth, cur, A)
-        eta[j] = opnorm(oth, 1)^(1 / (j + 1))
-        cur, oth = oth, cur
-    end
-    alpha = Inf
-    for j in 1:(r_max - 1)
-        aj = max(eta[j], eta[j + 1])
-        aj < alpha && (alpha = aj)
-    end
-    scale_val = (alpha > 0 && isfinite(alpha)) ? min(nA, alpha) : nA
-    scale_val <= theta && return 0, 0
-    return _phi_kernel_certify_s(max(ceil(Int, log2(scale_val / theta)), 0))
-end
-
-function _phi_kernel_select_s(A::AbstractMatrix, theta::Float64)
-    nA = opnorm(A, 1)
-    isfinite(nA) || return 0, -1
-    nA <= theta && return 0, 0
-    r_max = 5
-    eta = Vector{Float64}(undef, r_max)
-    P = A * A
-    eta[1] = opnorm(P, 1)^(1 / 2)
-    for j in 2:r_max
-        P = P * A
-        eta[j] = opnorm(P, 1)^(1 / (j + 1))
-    end
-    alpha = Inf
-    for j in 1:(r_max - 1)
-        aj = max(eta[j], eta[j + 1])
-        aj < alpha && (alpha = aj)
-    end
-    scale_val = (alpha > 0 && isfinite(alpha)) ? min(nA, alpha) : nA
-    scale_val <= theta && return 0, 0
-    return _phi_kernel_certify_s(max(ceil(Int, log2(scale_val / theta)), 0))
-end
+# The factored polynomial cancels large intermediate entries when ||A||_1 is
+# large, even if the power norms of A are small, so it is used only unscaled.
+_phi_use_kernel(A::AbstractMatrix, p::Integer) =
+    1 <= p <= 3 && eltype(A) <: Union{Float64, ComplexF64} &&
+    opnorm(A, 1) <= _phi_kernel_data(p)[2]
 
 @inline function _phi_kcomb3!(dst, c, o, B1, B2)
     c0, c1, c2 = c[o + 1], c[o + 2], c[o + 3]
@@ -304,16 +250,10 @@ end
     return dst
 end
 
-# In-place evaluation of the 5-product degree-24+ kernel for phi_p(A_s),
-# writing the scaled matrix A_s into cache.As and phi_p(A_s) into out_p.
-# Returns (s, info) where info == 0 on success, -1 on non-finite input/output
-# and 1 when the scaling is not certified.
-function _phi_almohy_kernel_eval!(out_p::AbstractMatrix, A::AbstractMatrix, p::Integer, cache::PhiPadeCache)
-    inv_s, theta, c = _phi_kernel_data(p)
-    s, info = _phi_kernel_select_s!(cache, A, theta)
-    info == 0 || return s, info
-    As = cache.As
-    @. As = A / exp2(s)
+# In-place evaluation of the 5-product degree-24+ kernel, writing phi_p(As) into
+# out_p. `out_p` must not alias `As`.
+function _phi_almohy_kernel_eval!(out_p::AbstractMatrix, As::AbstractMatrix, p::Integer, cache::PhiPadeCache)
+    inv_s, _, c = _phi_kernel_data(p)
     Y = cache.tmp
     @. Y = As * inv_s
     B2, B3, B4, B5, B6 = cache.Apow[2], cache.Apow[3], cache.Apow[4], cache.Apow[5],
@@ -332,9 +272,7 @@ function _phi_almohy_kernel_eval!(out_p::AbstractMatrix, A::AbstractMatrix, p::I
     _phi_kcomb6!(L, c, 24, Y, B2, B3, B4, B5)
     _phi_kcomb6!(R, c, 30, Y, B2, B3, B4, B5)
     mul!(B6, L, R)
-    _phi_kcomb7!(out_p, c, 36, Y, B2, B3, B4, B5, B6)
-    all(isfinite, out_p) || return s, -1
-    return s, 0
+    return _phi_kcomb7!(out_p, c, 36, Y, B2, B3, B4, B5, B6)
 end
 
 # Out-of-place container-preserving counterpart (e.g. for SMatrix inputs).

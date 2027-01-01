@@ -458,36 +458,6 @@ function _phi_solve!(cache::PhiPadeCache, Dm, Nm, X)
     end
 end
 
-function _phi_recover_and_double!(
-        out::AbstractVector{<:AbstractMatrix}, As::AbstractMatrix, p::Integer,
-        s::Integer, tmp::AbstractMatrix
-    )
-    n = size(As, 1)
-    # Recurrence (2.9): R^{(j)} = As R^{(j+1)} + I/j!, j = p-1 : -1 : 0.
-    for k in p:-1:1
-        mul!(out[k], As, out[k + 1])
-        f = 1 / _factf(k - 1)
-        @inbounds for d in 1:n
-            out[k][d, d] += f
-        end
-    end
-
-    # Undo the scaling with the double-argument formula (2.10), s times.
-    for _ in 1:s
-        for j in p:-1:1
-            mul!(tmp, out[1], out[j + 1])
-            for k in 1:j
-                @. tmp += (1 / _factf(j - k)) * out[k + 1]
-            end
-            tmp ./= exp2(j)
-            copyto!(out[j + 1], tmp)
-        end
-        mul!(tmp, out[1], out[1])
-        copyto!(out[1], tmp)
-    end
-    return out
-end
-
 """
     _phi_almohy!(out, A, p, cache) -> out
 
@@ -501,31 +471,19 @@ function _phi_almohy!(
         cache::PhiPadeCache
     )
     n = size(A, 1)
-    # For p = 1..3 on Float64/ComplexF64, use the certified 5-product
-    # degree-24+ Taylor kernel (src/phi_kernels.jl) to avoid the Pade solve
-    # and backward-error parameter search; fall back to Pade if a finite input
-    # overflows the kernel evaluation.
-    if 1 <= p <= 3 && eltype(A) <: Union{Float64, ComplexF64}
-        _phi_cache_check(cache, n, 5)
-        s, info = _phi_almohy_kernel_eval!(out[p + 1], A, p, cache)
-        if info == 0
-            cache.info[] = 0
-            return _phi_recover_and_double!(out, cache.As, p, s, cache.tmp)
-        elseif !all(isfinite, A)
-            cache.info[] = -1
-            for j in 1:(p + 1)
-                fill!(out[j], NaN)
-            end
-            return out
-        end
-    end
-    m, s, tau = _select_parameters_phi!(cache, A, p)
     As = cache.As
-    @. As = A / exp2(s)
-    _phi_pade_coef!(cache.Ncoef, cache.Dcoef, cache.Amat, m, p)
-    Nm, Dm = _paterson_stockmeyer!(cache, As, m, tau)
-
-    info = _phi_solve!(cache, Dm, Nm, out[p + 1])
+    if _phi_use_kernel(A, p)
+        _phi_cache_check(cache, n, 5)
+        s, info = 0, 0
+        copyto!(As, A)
+        _phi_almohy_kernel_eval!(out[p + 1], As, p, cache)
+    else
+        m, s, tau = _select_parameters_phi!(cache, A, p)
+        @. As = A / exp2(s)
+        _phi_pade_coef!(cache.Ncoef, cache.Dcoef, cache.Amat, m, p)
+        Nm, Dm = _paterson_stockmeyer!(cache, As, m, tau)
+        info = _phi_solve!(cache, Dm, Nm, out[p + 1])
+    end
     if info == 0 && !all(isfinite, out[p + 1])
         # NaN/Inf inputs reach here with info == 0 (the LU does not flag NaN
         # pivots); report them so integrators can test cache.info[] alone.
@@ -541,7 +499,30 @@ function _phi_almohy!(
         return out
     end
 
-    return _phi_recover_and_double!(out, As, p, s, cache.tmp)
+    # Recurrence (2.9): R^{(j)} = As R^{(j+1)} + I/j!, j = p-1 : -1 : 0.
+    for k in p:-1:1
+        mul!(out[k], As, out[k + 1])
+        f = 1 / _factf(k - 1)
+        @inbounds for d in 1:n
+            out[k][d, d] += f
+        end
+    end
+
+    # Undo the scaling with the double-argument formula (2.10), s times.
+    tmp = cache.tmp
+    for _ in 1:s
+        for j in p:-1:1
+            mul!(tmp, out[1], out[j + 1])
+            for k in 1:j
+                @. tmp += (1 / _factf(j - k)) * out[k + 1]
+            end
+            tmp ./= exp2(j)
+            copyto!(out[j + 1], tmp)
+        end
+        mul!(tmp, out[1], out[1])
+        copyto!(out[1], tmp)
+    end
+    return out
 end
 
 ## ----------------- generic (container-preserving) implementation -------------
@@ -644,7 +625,32 @@ returned matrices have the same type as `A` (e.g. an `SMatrix` input yields
 `SMatrix` results). Used for immutable/static matrices, where the in-place
 workspace path does not apply.
 """
-function _phi_recover_and_double(Rmp, As, p::Integer, s::Integer)
+function _phi_almohy_generic(A::AbstractMatrix, p::Integer)
+    if _phi_use_kernel(A, p)
+        s = 0
+        As = A ./ exp2(s)
+        Rmp = _phi_kernel_eval(As, p)
+    else
+        m, s, tau = _select_parameters_phi(A, p)
+        As = A ./ exp2(s)
+        m1 = m + 1
+        Ncoef = Vector{Float64}(undef, m1)
+        Dcoef = Vector{Float64}(undef, m1)
+        Amat = Matrix{Float64}(undef, m1, m1)
+        _phi_pade_coef!(Ncoef, Dcoef, Amat, m, p)
+        Nm, Dm = _paterson_stockmeyer(As, Ncoef, Dcoef, tau, m)
+
+        # No-throw on a numerically singular denominator (pathological input):
+        # NaN results let adaptive integrators reject the step instead of
+        # aborting.
+        Rmp = try
+            Dm \ Nm
+        catch e
+            e isa SingularException || rethrow()
+            zero(As) .+ eltype(As)(NaN)
+        end
+    end
+
     Rm = Vector{typeof(As)}(undef, p + 1)
     Rm[p + 1] = Rmp
     Id = one(As)
@@ -662,38 +668,4 @@ function _phi_recover_and_double(Rmp, As, p::Integer, s::Integer)
         Rm[1] = Rm[1] * Rm[1]
     end
     return Rm
-end
-
-function _phi_almohy_generic(A::AbstractMatrix, p::Integer)
-    if 1 <= p <= 3 && eltype(A) <: Union{Float64, ComplexF64}
-        _, theta, _ = _phi_kernel_data(p)
-        sk, info = _phi_kernel_select_s(A, theta)
-        if info == 0
-            Ask = A ./ exp2(sk)
-            Rmp = _phi_kernel_eval(Ask, p)
-            if all(isfinite, Rmp)
-                return _phi_recover_and_double(Rmp, Ask, p, sk)
-            end
-        elseif !all(isfinite, A)
-            return [zero(A) .+ eltype(A)(NaN) for _ in 1:(p + 1)]
-        end
-    end
-    m, s, tau = _select_parameters_phi(A, p)
-    As = A ./ exp2(s)
-    m1 = m + 1
-    Ncoef = Vector{Float64}(undef, m1)
-    Dcoef = Vector{Float64}(undef, m1)
-    Amat = Matrix{Float64}(undef, m1, m1)
-    _phi_pade_coef!(Ncoef, Dcoef, Amat, m, p)
-    Nm, Dm = _paterson_stockmeyer(As, Ncoef, Dcoef, tau, m)
-
-    # No-throw on a numerically singular denominator (pathological input): NaN
-    # results let adaptive integrators reject the step instead of aborting.
-    Rmp_pade = try
-        Dm \ Nm
-    catch e
-        e isa SingularException || rethrow()
-        zero(As) .+ eltype(As)(NaN)
-    end
-    return _phi_recover_and_double(Rmp_pade, As, p, s)
 end
