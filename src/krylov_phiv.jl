@@ -116,7 +116,10 @@ A Krylov subspace is constructed using `arnoldi` and `exp!` is called
 on the Hessenberg matrix. Consult `arnoldi` for the values of the
 keyword arguments. An alternative algorithm, where an error estimate
 generated on-the-fly is used to terminate the Krylov iteration, can be
-employed by setting the kwarg `mode=:error_estimate`.
+employed by setting the kwarg `mode=:error_estimate`. In happy-breakdown
+mode with a sparse CSC matrix and a sparse starting vector, `expv` may
+allocate a dense basis with `m + 1` columns when the matrix has at least that
+many stored entries per row on average, even if the iteration terminates early.
 
     expv(t, Ks; cache, expmethod = ExpMethodHigham2005Base()) -> exp(tA)b
 
@@ -142,6 +145,32 @@ function _expv_hb(
     Ks = arnoldi(A, b; kwargs_arnoldi...)
     w = similar(b, promote_type(Tt, eltype(A), eltype(b)))
     return expv!(w, t, Ks; cache = cache, expmethod = expmethod)
+end
+function _use_sparse_expv_workspace(nnzA, n, m)
+    return n > 0 && div(nnzA, n) <= m
+end
+function _expv_hb(
+        t, A::SparseMatrixCSC, b::SparseVector{Tb, Ti};
+        m = min(30, size(A, 1)), kwargs...
+    ) where {Tb, Ti}
+    # Fill-in makes a sparse Arnoldi basis expensive to update. Use dense
+    # workspace when the basis has at most as many entries as the stored matrix.
+    if iszero(b) || _use_sparse_expv_workspace(nnz(A), length(b), m)
+        return invoke(_expv_hb, Tuple{Any, Any, Any}, t, A, b; m, kwargs...)
+    end
+    w = _expv_hb(t, A, Vector(b); m, kwargs...)
+    stored = count(value -> iszero(value) !== true, w)
+    indices = Vector{Ti}(undef, stored)
+    values = Vector{eltype(w)}(undef, stored)
+    j = 0
+    @inbounds for (i, value) in enumerate(w)
+        if iszero(value) !== true
+            j += 1
+            indices[j] = i
+            values[j] = value
+        end
+    end
+    return SparseVector(length(w), indices, values)
 end
 function _expv_ee(
         t::Tt, A, b; m = min(30, size(A, 1)), tol = 1.0e-7, rtol = √(tol),
