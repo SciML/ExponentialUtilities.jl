@@ -162,7 +162,9 @@ internally.
 
   - `tau`: initial internal step size. `0` selects an estimate.
   - `m`: maximum Krylov dimension per internal step.
-  - `tol`: requested relative tolerance for adaptive stepping.
+  - `tol`: requested relative tolerance for adaptive stepping, also used to estimate
+    `tau` when it is `0`. Must be positive when it sets or adapts the step size, except
+    for steps that are exact without it: a Krylov breakdown or a zero error estimate.
   - `opnorm`: `nothing`, a scalar bound, or callable `(A, Inf) -> bound`.
   - `adaptive`: enable joint step-size and Krylov-dimension adaptation.
   - `iop`, `correct`, `caches`, `delta`, `ishermitian`, `gamma`, `NA`, and
@@ -281,7 +283,9 @@ function phiv_timestep!(
     if !arnoldi_scale
         opn = opnorm isa Number ? opnorm : opnorm(A, Inf)
         abstol = tol * opn
-        if iszero(tau)
+        # Without a positive `tol` the step stays zero, which is only allowed if the
+        # first Krylov step breaks down (checked below).
+        if iszero(tau) && tol > 0
             b0norm = norm(_coeffcol(B, 1), Inf)
             tau = 10 / opn *
                 (
@@ -372,14 +376,17 @@ function phiv_timestep!(
             opn = LinearAlgebra.opnorm(getH(Ks), 1)
             abstol = tol * opn
             if seed_arnoldi_tau
-                b0norm = norm(_coeffcol(B, 1), Inf)
-                tau = min(
-                    tend - t,
-                    gamma * 10 / opn * (
-                        abstol * ((m + 1) / ℯ)^(m + 1) * sqrt(2 * pi * (m + 1)) /
-                            (4 * opn * b0norm)
-                    )^(1 / m)
-                )
+                tau = zero(tau)
+                if tol > 0
+                    b0norm = norm(_coeffcol(B, 1), Inf)
+                    tau = min(
+                        tend - t,
+                        gamma * 10 / opn * (
+                            abstol * ((m + 1) / ℯ)^(m + 1) * sqrt(2 * pi * (m + 1)) /
+                                (4 * opn * b0norm)
+                        )^(1 / m)
+                    )
+                end
             end
             verbose && println("Absolute tolerance (Arnoldi estimate): $abstol")
         end
@@ -387,13 +394,20 @@ function phiv_timestep!(
         breakdown = Ks.wasbreakdown || iszero(Ks.beta)
         if breakdown
             tau = tend - t
+        elseif iszero(tau)
+            # A zero step never advances time
+            throw(_nonpositive_tol_error(tol))
         end
         _, epsilon = _phiv!(P, tau, Ks, p + 1, phiv_cache, correct, ExpMethodHigham2005Base())
         verbose && println("t = $t, m = $m, tau = $tau, error estimate = $epsilon")
         # A happy breakdown means the Krylov subspace is already A-invariant, so
         # `_phiv!` is exact and the error estimate carries no information to adapt on:
         # `m` no longer changes it, which would leave `kappa == 1` below.
-        if adaptive && !breakdown
+        # A zero error estimate meets any tolerance, so it needs no adaptation either.
+        if adaptive && !breakdown && !iszero(epsilon)
+            if !(tol > 0)
+                throw(_nonpositive_tol_error(tol))
+            end
             omega = (tend / tau) * (epsilon / abstol)
             epsilon_old = epsilon
             m_old = m
@@ -457,6 +471,8 @@ function phiv_timestep!(
     return U
 end
 # Helper functions for phiv_timestep!
+_nonpositive_tol_error(tol) =
+    ArgumentError(lazy"tol must be positive when it sets or adapts the step size, got $tol")
 function _phiv_timestep_adapt(
         m, tau, epsilon, m_old, tau_old, epsilon_old, q, kappa,
         gamma, omega, maxtau, n, p, NA, iop, Hnorm, verbose
