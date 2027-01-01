@@ -34,7 +34,7 @@ run_qa(
         # ArrayInterface.parameterless_type is not declared public but is the
         # standard way to adapt a host array to the GPU array type of `w`.
         all_explicit_imports_are_public = (;
-            ignore = (:diagview, :parameterless_type),
+            ignore = (:parameterless_type,),
         ),
     ),
 )
