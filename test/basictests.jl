@@ -661,10 +661,11 @@ end
     @test y isa SparseVector{Float64, Int32}
     @test y ≈ exp(t * Matrix(A)) * dense_b
 
-    expv_bytes(t, A, b) = @allocated expv(t, A, b)
-    expv(t, A, dense_b)
-    sparse_bytes = expv_bytes(t, A, b)
-    dense_bytes = expv_bytes(t, A, dense_b)
+    expv_bytes(t, A, b, m) = @allocated expv(t, A, b; m)
+    expv_bytes(t, A, b, 30)
+    expv_bytes(t, A, dense_b, 30)
+    sparse_bytes = expv_bytes(t, A, b, 30)
+    dense_bytes = expv_bytes(t, A, dense_b, 30)
     # Allow for converting the input and storing the sparse result.
     @test sparse_bytes <= dense_bytes + 4n * (sizeof(Float64) + sizeof(Int))
 
@@ -684,6 +685,15 @@ end
     @test iszero(y)
     zero_bytes = @allocated zero_expv()
     @test zero_bytes <= 8nz * sizeof(Int)
+
+    dense_full_b = ones(nz)
+    full_b = SparseVector{Float64, Int32}(dense_full_b)
+    @test expv(t, wide, full_b; m = 1) ≈ exp(-64t) * dense_full_b
+    expv_bytes(t, wide, full_b, 1)
+    expv_bytes(t, wide, dense_full_b, 1)
+    full_sparse_bytes = expv_bytes(t, wide, full_b, 1)
+    full_dense_bytes = expv_bytes(t, wide, dense_full_b, 1)
+    @test full_sparse_bytes <= full_dense_bytes + nz * (3sizeof(Float64) + sizeof(Int32))
 
     # The dense/sparse cutoff must not multiply the dimensions, which would
     # overflow on 32-bit platforms.

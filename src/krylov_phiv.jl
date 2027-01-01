@@ -159,7 +159,18 @@ function _expv_hb(
         return invoke(_expv_hb, Tuple{Any, Any, Any}, t, A, b; m, kwargs...)
     end
     w = _expv_hb(t, A, Vector(b); m, kwargs...)
-    return SparseVector{eltype(w), Ti}(w)
+    stored = count(value -> iszero(value) !== true, w)
+    indices = Vector{Ti}(undef, stored)
+    values = Vector{eltype(w)}(undef, stored)
+    j = 0
+    @inbounds for (i, value) in enumerate(w)
+        if iszero(value) !== true
+            j += 1
+            indices[j] = i
+            values[j] = value
+        end
+    end
+    return SparseVector(length(w), indices, values)
 end
 function _expv_ee(
         t::Tt, A, b; m = min(30, size(A, 1)), tol = 1.0e-7, rtol = √(tol),
