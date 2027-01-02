@@ -650,6 +650,21 @@ end
     end
 end
 
+@testset "Static Taylor expv ($T, dimension $N)" for T in (Float32, Float64, ComplexF32, ComplexF64), N in (5, 8)
+    A_real = [(i == j ? -i / 8 : (i - j) / 32) for i in 1:N, j in 1:N]
+    A = SMatrix{N, N, T}(T <: Complex ? A_real + im * transpose(A_real) / 4 : A_real)
+    v = SVector{N, T}(ntuple(i -> (-1)^i * i / 8, N))
+
+    R = real(T)
+    A_ref = T <: Complex ? Matrix{ComplexF64}(A) : Matrix{Float64}(A)
+    for t in R.((0, 1 // 8, 3))
+        expected = exp(Float64(t) * A_ref) * Vector{eltype(A_ref)}(v)
+        result = @inferred expv(t, A, v)
+        @test result isa SVector{N, T}
+        @test result ≈ expected rtol = 64 * eps(R) atol = 0
+    end
+end
+
 @testset "Arnoldi & Krylov" begin
     Random.seed!(0)
     n = 20

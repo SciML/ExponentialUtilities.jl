@@ -180,7 +180,7 @@ end
     F = v
     Ai /= s
     η = exp(μ * t / s)
-    ϵ = default_tolerance(T)
+    ϵ = default_tolerance(real(T))
     for _ in 1:s
         c₁ = norm(v, Inf)
         for j in 1:mo
